@@ -1,0 +1,33 @@
+# Rust
+/target/
+**/target/
+Cargo.lock
+
+# Rust generated files
+**/*.rs.bk
+*.pdb
+*.idb
+*.ilk
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.a
+
+# IDE / editors
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+logs/
+
+tmp/
+/target
+/.vscode
+/.idea
