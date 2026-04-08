@@ -306,7 +306,7 @@ fn main() {
         let mut cli = CodexChatClient::connect(&url, trace).await?;
         cli.initialize().await?;
         let thread_id = cli.ensure_thread().await?;
-        Ok((cli, thread_id))
+        Ok::<(CodexChatClient, String), String>((cli, thread_id))
     }) {
         Ok(v) => v,
         Err(err) => {

@@ -351,23 +351,6 @@ fn response_id_key(id: &RpcId) -> String {
     }
 }
 
-fn response_id_from_value(value: &Option<Value>) -> Option<RpcId> {
-    let id = value.as_ref()?;
-    if id.is_null() {
-        return Some(RpcId::Null);
-    }
-    if let Some(v) = id.as_u64() {
-        return v.try_into().ok().map(RpcId::Number);
-    }
-    if let Some(v) = id.as_i64() {
-        return Some(RpcId::Number(v));
-    }
-    if let Some(v) = id.as_str() {
-        return Some(RpcId::String(v.to_string()));
-    }
-    None
-}
-
 fn response_id_key_from_value(value: &Value) -> Option<String> {
     let id = value.get("id")?;
     if id.is_null() {
