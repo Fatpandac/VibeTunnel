@@ -1,4 +1,4 @@
-use codex_stdio_domain_demo::{RpcError, RpcId, RpcRequest, RpcResponse};
+use crate::{RpcError, RpcId, RpcRequest, RpcResponse};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -228,7 +228,7 @@ impl CodexChatClient {
             });
         }
 
-        let mut timer = sleep(Duration::from_secs(1200));
+        let timer = sleep(Duration::from_secs(1200));
         tokio::pin!(timer);
 
         loop {
@@ -568,7 +568,7 @@ fn extract_assistant_text(value: &Value) -> Option<String> {
         if let Some(msg) = turn
             .get("fragments")
             .and_then(Value::as_array)
-            .and_then(first_text_fragment)
+            .and_then(|fragments| first_text_fragment(fragments.as_slice()))
         {
             return Some(msg);
         }
