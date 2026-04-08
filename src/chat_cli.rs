@@ -1,0 +1,428 @@
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
+
+use codex_stdio_domain_demo::codex_client::{CodexChatClient, TurnStreamEvent};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::ExecutableCommand;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout};
+use ratatui::prelude::{Color, Line, Terminal};
+use ratatui::prelude::{CrosstermBackend, Frame};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc as tokio_mpsc, Mutex as TokioMutex};
+
+#[derive(Debug)]
+enum Role {
+    User,
+    Assistant,
+    System,
+}
+
+#[derive(Debug)]
+struct Message {
+    role: Role,
+    text: String,
+}
+
+struct AppState {
+    input: String,
+    messages: Vec<Message>,
+    status: String,
+    waiting: bool,
+    thread_id: Option<String>,
+    turn_id: Option<String>,
+    stream_rx: Option<tokio_mpsc::UnboundedReceiver<TurnStreamEvent>>,
+    done_rx: Option<std_mpsc::Receiver<Result<String, String>>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            messages: Vec::new(),
+            status: "ready".to_string(),
+            waiting: false,
+            thread_id: None,
+            turn_id: None,
+            stream_rx: None,
+            done_rx: None,
+        }
+    }
+}
+
+fn parse_args() -> (String, bool) {
+    let mut url = "ws://127.0.0.1:9002".to_string();
+    let mut trace = false;
+    for arg in std::env::args().skip(1) {
+        if arg == "--trace" || arg == "-v" {
+            trace = true;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            url = arg;
+        }
+    }
+    (url, trace)
+}
+
+fn merge_stream_chunk(existing: &str, chunk: &str) -> String {
+    if chunk.is_empty() {
+        return String::new();
+    }
+    if existing.is_empty() {
+        return chunk.to_string();
+    }
+    if existing == chunk || existing.ends_with(chunk) {
+        return String::new();
+    }
+    if let Some(rest) = chunk.strip_prefix(existing) {
+        return rest.to_string();
+    }
+    if existing.starts_with(chunk) {
+        return String::new();
+    }
+    chunk.to_string()
+}
+
+fn ensure_last_assistant(messages: &mut Vec<Message>) -> &mut Message {
+    let need_new = !matches!(messages.last(), Some(m) if matches!(m.role, Role::Assistant));
+    if need_new {
+        messages.push(Message {
+            role: Role::Assistant,
+            text: String::new(),
+        });
+    }
+    messages.last_mut().expect("assistant message exists")
+}
+
+fn drain_turn_events(state: &mut AppState) {
+    let mut done = false;
+    let mut last_was_empty = false;
+    if let Some(rx) = state.stream_rx.as_mut() {
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => match ev {
+                    TurnStreamEvent::Started { turn_id } => state.turn_id = Some(turn_id),
+                    TurnStreamEvent::Delta { text, .. } => {
+                        let last = ensure_last_assistant(&mut state.messages);
+                        let add = merge_stream_chunk(&last.text, &text);
+                        if !add.is_empty() {
+                            last.text.push_str(&add);
+                            last_was_empty = false;
+                        }
+                    }
+                    TurnStreamEvent::Completed { text, .. } => {
+                        if !text.is_empty() {
+                            let last = ensure_last_assistant(&mut state.messages);
+                            let add = merge_stream_chunk(&last.text, &text);
+                            if !add.is_empty() {
+                                last.text.push_str(&add);
+                            }
+                        }
+                        done = true;
+                    }
+                    TurnStreamEvent::Error { message, .. } => {
+                        state
+                            .messages
+                            .push(Message { role: Role::System, text: format!("error: {message}") });
+                        state.status = "error".to_string();
+                        done = true;
+                    }
+                },
+                Err(tokio_mpsc::error::TryRecvError::Empty) => break,
+                Err(_) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(done_rx) = state.done_rx.as_ref() {
+        match done_rx.try_recv() {
+            Ok(Ok(text)) => {
+                if text.is_empty() && !state.messages.iter().any(|m| {
+                    matches!(m.role, Role::Assistant) && !m.text.trim().is_empty()
+                }) {
+                    state
+                        .messages
+                        .push(Message { role: Role::Assistant, text: "<empty>".to_string() });
+                }
+                if !last_was_empty && state.messages.last().map(|m| m.text.is_empty()) == Some(true) {
+                    state.messages.pop();
+                }
+                state.status = "completed".to_string();
+                done = true;
+            }
+            Ok(Err(err)) => {
+                state
+                    .messages
+                    .push(Message { role: Role::System, text: format!("error: {err}") });
+                state.status = "error".to_string();
+                done = true;
+            }
+            Err(std_mpsc::TryRecvError::Empty) => {}
+            Err(_) => done = true,
+        }
+    }
+
+    if done {
+        state.waiting = false;
+        state.turn_id = None;
+        state.stream_rx = None;
+        state.done_rx = None;
+    }
+}
+
+fn ui_draw(f: &mut Frame, state: &mut AppState) {
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length(3),
+        ])
+        .split(f.size());
+
+    let mut lines = Vec::new();
+    for msg in &state.messages {
+        let (prefix, color) = match msg.role {
+            Role::User => ("你", Color::Cyan),
+            Role::Assistant => ("codex", Color::Green),
+            Role::System => ("sys", Color::Yellow),
+        };
+        lines.push(Line::styled(
+            format!("{prefix}: {}", msg.text),
+            ratatui::style::Style::default().fg(color),
+        ));
+    }
+    if lines.is_empty() {
+        lines.push(Line::from("还没有消息，输入后回车开始聊天"));
+    }
+
+    let convo = Paragraph::new(lines).block(
+        Block::default()
+            .title("Conversation")
+            .borders(Borders::ALL),
+    ).wrap(Wrap { trim: false });
+
+    let input = Paragraph::new(state.input.clone()).block(
+        Block::default()
+            .title(format!("Input: {}", state.status))
+            .borders(Borders::ALL),
+    );
+
+    let status_text = if state.waiting {
+        "Ctrl+C: 打断本轮 | Esc: 退出"
+    } else {
+        "Enter: 发送 | Esc: 退出"
+    };
+    let status = Paragraph::new(status_text).alignment(Alignment::Left).block(
+        Block::default()
+            .title("Tips")
+            .borders(Borders::ALL),
+    );
+
+    f.render_widget(convo, layout[1]);
+    f.render_widget(input, layout[2]);
+    f.render_widget(status, layout[0]);
+}
+
+fn start_turn(
+    rt: &Runtime,
+    client: &Arc<TokioMutex<CodexChatClient>>,
+    thread_id: &str,
+    prompt: String,
+    state: &mut AppState,
+) {
+    if state.waiting {
+        return;
+    }
+
+    let (stream_tx, stream_rx) = tokio_mpsc::unbounded_channel::<TurnStreamEvent>();
+    let (done_tx, done_rx) = std_mpsc::channel::<Result<String, String>>();
+    let client = Arc::clone(client);
+    let thread_id = thread_id.to_string();
+    let prompt_for_spawn = prompt.clone();
+
+    rt.spawn(async move {
+        let mut guard = client.lock().await;
+        let result = guard.send_turn_streaming(&thread_id, &prompt_for_spawn, stream_tx).await;
+        let _ = done_tx.send(result);
+    });
+
+    state.messages.push(Message {
+        role: Role::User,
+        text: prompt,
+    });
+    state.messages.push(Message {
+        role: Role::Assistant,
+        text: String::new(),
+    });
+    state.waiting = true;
+    state.status = "waiting for codex".to_string();
+    state.stream_rx = Some(stream_rx);
+    state.done_rx = Some(done_rx);
+    state.turn_id = None;
+}
+
+fn main() {
+    let (url, trace) = parse_args();
+    let mut stdout = io::stdout();
+    if let Err(err) = stdout.execute(EnterAlternateScreen) {
+        eprintln!("failed to enter alternate screen: {err}");
+        return;
+    }
+    if let Err(err) = terminal::enable_raw_mode() {
+        eprintln!("failed to enter raw mode: {err}");
+        let _ = stdout.execute(LeaveAlternateScreen);
+        return;
+    }
+
+    let mut terminal = match Terminal::new(CrosstermBackend::new(io::stdout())) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("terminal init failed: {err}");
+            let _ = terminal::disable_raw_mode();
+            let _ = stdout.execute(LeaveAlternateScreen);
+            return;
+        }
+    };
+
+    let rt = match Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("failed to init tokio runtime: {err}");
+            let _ = terminal::disable_raw_mode();
+            let _ = stdout.execute(LeaveAlternateScreen);
+            return;
+        }
+    };
+
+    let (client, thread_id) = match rt.block_on(async {
+        let mut cli = CodexChatClient::connect(&url, trace).await?;
+        cli.initialize().await?;
+        let thread_id = cli.ensure_thread().await?;
+        Ok((cli, thread_id))
+    }) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("connect failed: {err}");
+            let _ = terminal::disable_raw_mode();
+            let _ = stdout.execute(LeaveAlternateScreen);
+            return;
+        }
+    };
+    let client = Arc::new(TokioMutex::new(client));
+
+    let mut state = AppState::default();
+    state.thread_id = Some(thread_id);
+    state.messages.push(Message {
+        role: Role::System,
+        text: "已连接 Codex，输入消息，回车发送".to_string(),
+    });
+
+    let mut exit = false;
+    while !exit {
+        drain_turn_events(&mut state);
+        if let Err(err) = terminal.draw(|f| ui_draw(f, &mut state)) {
+            eprintln!("draw failed: {err}");
+            break;
+        }
+
+        let has_event = event::poll(Duration::from_millis(32)).unwrap_or(false);
+        if !has_event {
+            continue;
+        }
+
+        let event = match event::read() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+
+        if let Event::Key(key) = event {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+
+            match key {
+                KeyEvent {
+                    code: KeyCode::Esc,
+                    ..
+                } => {
+                    if state.waiting {
+                        state
+                            .messages
+                            .push(Message { role: Role::System, text: "请先结束当前回复再退出".to_string() });
+                        continue;
+                    }
+                    exit = true;
+                }
+                KeyEvent {
+                    code: KeyCode::Enter,
+                    ..
+                } => {
+                    let prompt = state.input.trim().to_string();
+                    if prompt.is_empty() {
+                        continue;
+                    }
+                    state.input.clear();
+                    if let Some(thread_id) = state.thread_id.clone() {
+                        start_turn(&rt, &client, &thread_id, prompt, &mut state);
+                    } else {
+                        state.messages.push(Message {
+                            role: Role::System,
+                            text: "没有可用 thread_id".to_string(),
+                        });
+                    }
+                }
+                KeyEvent {
+                    code: KeyCode::Backspace,
+                    ..
+                } => {
+                    state.input.pop();
+                }
+                KeyEvent {
+                    code: KeyCode::Char('c'),
+                    modifiers,
+                    ..
+                } if modifiers.contains(KeyModifiers::CONTROL) => {
+                    if state.waiting && state.thread_id.is_some() && state.turn_id.is_some() {
+                        let thread_id = state.thread_id.clone().unwrap_or_default();
+                        let turn_id = state.turn_id.clone().unwrap_or_default();
+                        let client = Arc::clone(&client);
+                        rt.spawn(async move {
+                            let mut guard = client.lock().await;
+                            let _ = guard.interrupt_turn(&thread_id, &turn_id).await;
+                        });
+                        state.status = "sent turn/interrupt".to_string();
+                    }
+                }
+                KeyEvent {
+                    code: KeyCode::Char(c),
+                    modifiers,
+                    ..
+                } => {
+                    if !modifiers.contains(KeyModifiers::CONTROL) {
+                        state.input.push(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Err(err) = terminal::disable_raw_mode() {
+        eprintln!("disable_raw_mode failed: {err}");
+    }
+    if let Err(err) = io::stdout().execute(LeaveAlternateScreen) {
+        eprintln!("leave screen failed: {err}");
+    }
+    if let Err(err) = terminal.clear() {
+        eprintln!("clear terminal failed: {err}");
+    }
+    let _ = stdout.flush();
+}
