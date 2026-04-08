@@ -262,6 +262,17 @@ impl CodexChatClient {
                     }
 
                     if let Some((chunk, done)) = extract_turn_event_text(&event, &turn_id) {
+                        let chunk = strip_input_echo_prefix(&chunk, input);
+                        if chunk.is_empty() {
+                            if done {
+                                let _ = stream.send(TurnStreamEvent::Completed {
+                                    turn_id: turn_id.clone(),
+                                    text: accumulated.clone(),
+                                });
+                                return Ok(accumulated);
+                            }
+                            continue;
+                        }
                         let append = merge_stream_chunk(&accumulated, &chunk);
                         if !append.is_empty() {
                             accumulated.push_str(&append);
@@ -653,6 +664,24 @@ fn merge_stream_chunk(existing: &str, chunk: &str) -> String {
     }
     if existing.starts_with(chunk) {
         return String::new();
+    }
+    chunk.to_string()
+}
+
+fn strip_input_echo_prefix(chunk: &str, input: &str) -> String {
+    if chunk.is_empty() || input.is_empty() {
+        return chunk.to_string();
+    }
+    let trimmed_chunk = chunk.trim_start_matches('\u{feff}').trim();
+    let trimmed_input = input.trim();
+    if trimmed_chunk.is_empty() || trimmed_input.is_empty() {
+        return chunk.to_string();
+    }
+    if trimmed_chunk == trimmed_input {
+        return String::new();
+    }
+    if let Some(rest) = trimmed_chunk.strip_prefix(trimmed_input) {
+        return rest.to_string();
     }
     chunk.to_string()
 }
