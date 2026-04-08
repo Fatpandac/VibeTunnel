@@ -220,13 +220,11 @@ impl CodexChatClient {
             turn_id: turn_id.clone(),
         });
 
-        let mut accumulated = extract_assistant_text(&result).unwrap_or_default();
-        if !accumulated.is_empty() {
-            let _ = stream.send(TurnStreamEvent::Delta {
-                turn_id: turn_id.clone(),
-                text: accumulated.clone(),
-            });
-        }
+        let fallback = extract_assistant_text(&result)
+            .filter(|txt| !is_echo_of_input(txt, input))
+            .unwrap_or_default();
+        let mut accumulated = String::new();
+        let mut has_streamed = false;
 
         let timer = sleep(Duration::from_secs(1200));
         tokio::pin!(timer);
@@ -267,12 +265,16 @@ impl CodexChatClient {
                         let append = merge_stream_chunk(&accumulated, &chunk);
                         if !append.is_empty() {
                             accumulated.push_str(&append);
+                            has_streamed = true;
                             let _ = stream.send(TurnStreamEvent::Delta {
                                 turn_id: turn_id.clone(),
                                 text: append,
                             });
                         }
                         if done {
+                            if !has_streamed && !fallback.is_empty() && accumulated.is_empty() {
+                                accumulated = fallback.clone();
+                            }
                             let _ = stream.send(TurnStreamEvent::Completed {
                                 turn_id: turn_id.clone(),
                                 text: accumulated.clone(),
@@ -653,6 +655,15 @@ fn merge_stream_chunk(existing: &str, chunk: &str) -> String {
         return String::new();
     }
     chunk.to_string()
+}
+
+fn is_echo_of_input(response_text: &str, input: &str) -> bool {
+    let response = response_text.trim();
+    let input = input.trim();
+    if response.is_empty() || input.is_empty() {
+        return false;
+    }
+    response == input || response.starts_with(input)
 }
 
 fn pretty_json(value: &Value) -> String {
