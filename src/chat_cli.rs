@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::io::{self, Write};
-use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use codex_stdio_domain_demo::codex_client::{CodexChatClient, TurnStreamEvent};
@@ -14,7 +15,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc as tokio_mpsc, Mutex as TokioMutex};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum Role {
     User,
     Assistant,
@@ -27,6 +28,12 @@ struct Message {
     text: String,
 }
 
+#[derive(Debug, Default)]
+struct ToolRun {
+    command: String,
+    started: bool,
+}
+
 struct AppState {
     input: String,
     messages: Vec<Message>,
@@ -34,8 +41,15 @@ struct AppState {
     waiting: bool,
     thread_id: Option<String>,
     turn_id: Option<String>,
+    saw_assistant_text: bool,
+    saw_tool_output: bool,
+    loading_tick: u8,
     stream_rx: Option<tokio_mpsc::UnboundedReceiver<TurnStreamEvent>>,
     done_rx: Option<std_mpsc::Receiver<Result<String, String>>>,
+    tool_runs: HashMap<String, ToolRun>,
+    scroll: u16,
+    auto_scroll: bool,
+    next_tool_fallback_id: u64,
 }
 
 impl Default for AppState {
@@ -47,25 +61,47 @@ impl Default for AppState {
             waiting: false,
             thread_id: None,
             turn_id: None,
+            saw_assistant_text: false,
+            saw_tool_output: false,
+            loading_tick: 0,
             stream_rx: None,
             done_rx: None,
+            tool_runs: HashMap::new(),
+            scroll: 0,
+            auto_scroll: true,
+            next_tool_fallback_id: 0,
         }
     }
 }
 
-fn parse_args() -> (String, bool) {
+fn parse_args() -> (String, bool, Option<String>) {
     let mut url = "ws://127.0.0.1:9002".to_string();
     let mut trace = false;
-    for arg in std::env::args().skip(1) {
+    let mut trace_file = None;
+    let mut args = std::env::args().skip(1).peekable();
+
+    while let Some(arg) = args.next() {
         if arg == "--trace" || arg == "-v" {
             trace = true;
+            continue;
+        }
+        if arg == "--trace-file" {
+            if let Some(p) = args.next() {
+                trace = true;
+                trace_file = Some(p);
+            }
+            continue;
+        }
+        if arg.starts_with("--trace-file=") {
+            trace = true;
+            trace_file = Some(arg["--trace-file=".len()..].to_string());
             continue;
         }
         if !arg.starts_with('-') {
             url = arg;
         }
     }
-    (url, trace)
+    (url, trace, trace_file)
 }
 
 fn merge_stream_chunk(existing: &str, chunk: &str) -> String {
@@ -98,9 +134,29 @@ fn ensure_last_assistant(messages: &mut Vec<Message>) -> &mut Message {
     messages.last_mut().expect("assistant message exists")
 }
 
+fn show_tool_header(messages: &mut Vec<Message>, method: &str, command: &str) {
+    messages.push(Message {
+        role: Role::Assistant,
+        text: format!("[{method}] 执行命令: {command}"),
+    });
+}
+
+fn push_tool_completion(
+    messages: &mut Vec<Message>,
+    method: &str,
+    command: &str,
+) {
+    messages.push(Message {
+        role: Role::Assistant,
+        text: format!("[{method}] 执行完成: {command}"),
+    });
+}
+
 fn drain_turn_events(state: &mut AppState) {
     let mut done = false;
-    let mut last_was_empty = false;
+    let mut had_event = false;
+    let mut fallback_id = state.next_tool_fallback_id;
+
     if let Some(rx) = state.stream_rx.as_mut() {
         loop {
             match rx.try_recv() {
@@ -111,8 +167,9 @@ fn drain_turn_events(state: &mut AppState) {
                         let add = merge_stream_chunk(&last.text, &text);
                         if !add.is_empty() {
                             last.text.push_str(&add);
-                            last_was_empty = false;
                         }
+                        state.saw_assistant_text = true;
+                        had_event = true;
                     }
                     TurnStreamEvent::Completed { text, .. } => {
                         if !text.is_empty() {
@@ -121,8 +178,71 @@ fn drain_turn_events(state: &mut AppState) {
                             if !add.is_empty() {
                                 last.text.push_str(&add);
                             }
+                            state.saw_assistant_text = true;
                         }
                         done = true;
+                        had_event = true;
+                    }
+                    TurnStreamEvent::Tool {
+                        method,
+                        text: _,
+                        command,
+                        item_id,
+                        done: tool_done,
+                    } => {
+                        let key = match item_id {
+                            Some(id) => id,
+                            None => {
+                                fallback_id = fallback_id.saturating_add(1);
+                                format!("{method}:#{fallback_id}")
+                            }
+                        };
+                        if tool_done {
+                            let fallback = command
+                                .clone()
+                                .unwrap_or_else(|| "unknown command".to_string());
+                            if let Some(run) = state.tool_runs.remove(&key) {
+                                let command = if run.command.is_empty() {
+                                    fallback
+                                } else {
+                                    run.command
+                                };
+                                push_tool_completion(
+                                    &mut state.messages,
+                                    &method,
+                                    &command,
+                                );
+                            } else {
+                                push_tool_completion(
+                                    &mut state.messages,
+                                    &method,
+                                    &fallback,
+                                );
+                            }
+                            state.saw_tool_output = true;
+                            had_event = true;
+                            continue;
+                        }
+
+                        let cmd = command.unwrap_or_default();
+                        let run = state.tool_runs.entry(key).or_default();
+                        if run.command.is_empty() && !cmd.is_empty() {
+                            run.command = cmd;
+                        }
+
+                        if !run.started {
+                            let command_for_title = if run.command.is_empty() {
+                                "unknown command".to_string()
+                            } else {
+                                run.command.clone()
+                            };
+                            show_tool_header(&mut state.messages, &method, &command_for_title);
+                            run.started = true;
+                        }
+
+                        state.saw_tool_output = true;
+                        had_event = true;
+                        continue;
                     }
                     TurnStreamEvent::Error { message, .. } => {
                         state
@@ -130,6 +250,7 @@ fn drain_turn_events(state: &mut AppState) {
                             .push(Message { role: Role::System, text: format!("error: {message}") });
                         state.status = "error".to_string();
                         done = true;
+                        had_event = true;
                     }
                 },
                 Err(tokio_mpsc::error::TryRecvError::Empty) => break,
@@ -140,22 +261,33 @@ fn drain_turn_events(state: &mut AppState) {
             }
         }
     }
+    state.next_tool_fallback_id = fallback_id;
 
     if let Some(done_rx) = state.done_rx.as_ref() {
         match done_rx.try_recv() {
             Ok(Ok(text)) => {
-                if text.is_empty() && !state.messages.iter().any(|m| {
-                    matches!(m.role, Role::Assistant) && !m.text.trim().is_empty()
-                }) {
-                    state
-                        .messages
-                        .push(Message { role: Role::Assistant, text: "<empty>".to_string() });
-                }
-                if !last_was_empty && state.messages.last().map(|m| m.text.is_empty()) == Some(true) {
-                    state.messages.pop();
+                if text.is_empty() {
+                    if !state.saw_assistant_text && !state.saw_tool_output {
+                        state.messages.push(Message {
+                            role: Role::System,
+                            text: "codex 当前轮没有可展示文本（可能尚未产出可读回复）".to_string(),
+                        });
+                    }
+                } else if !state.saw_assistant_text {
+                    let last = ensure_last_assistant(&mut state.messages);
+                    if last.text.trim().is_empty() {
+                        last.text = text;
+                    } else {
+                        let add = merge_stream_chunk(&last.text, &text);
+                        if !add.is_empty() {
+                            last.text.push_str(&add);
+                        }
+                    }
+                    state.saw_assistant_text = true;
                 }
                 state.status = "completed".to_string();
                 done = true;
+                had_event = true;
             }
             Ok(Err(err)) => {
                 state
@@ -163,6 +295,7 @@ fn drain_turn_events(state: &mut AppState) {
                     .push(Message { role: Role::System, text: format!("error: {err}") });
                 state.status = "error".to_string();
                 done = true;
+                had_event = true;
             }
             Err(std_mpsc::TryRecvError::Empty) => {}
             Err(_) => done = true,
@@ -174,7 +307,24 @@ fn drain_turn_events(state: &mut AppState) {
         state.turn_id = None;
         state.stream_rx = None;
         state.done_rx = None;
+        state.loading_tick = 0;
+        state.tool_runs.clear();
+        state.auto_scroll = true;
     }
+
+    if had_event && state.waiting {
+        state.auto_scroll = true;
+    }
+}
+
+fn estimate_rendered_rows(lines: &[Line], width: usize) -> usize {
+    let width = width.max(1);
+    let mut total = 0usize;
+    for line in lines {
+        let chars = line.to_string().chars().count();
+        total += if chars == 0 { 1 } else { (chars - 1) / width + 1 };
+    }
+    total
 }
 
 fn ui_draw(f: &mut Frame, state: &mut AppState) {
@@ -194,20 +344,36 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
             Role::Assistant => ("codex", Color::Green),
             Role::System => ("sys", Color::Yellow),
         };
-        lines.push(Line::styled(
-            format!("{prefix}: {}", msg.text),
-            ratatui::style::Style::default().fg(color),
-        ));
+        let style = ratatui::style::Style::default().fg(color);
+        let raw = msg.text.as_str();
+        let first_prefix = format!("{prefix}: ");
+        let indent = " ".repeat(first_prefix.len());
+        for (idx, part) in raw.split('\n').enumerate() {
+            let text = if idx == 0 {
+                format!("{first_prefix}{part}")
+            } else {
+                format!("{indent}{part}")
+            };
+            lines.push(Line::styled(text, style));
+        }
     }
     if lines.is_empty() {
         lines.push(Line::from("还没有消息，输入后回车开始聊天"));
     }
 
-    let convo = Paragraph::new(lines).block(
-        Block::default()
-            .title("Conversation")
-            .borders(Borders::ALL),
-    ).wrap(Wrap { trim: false });
+    let viewport_height = layout[1].height.saturating_sub(2) as usize;
+    let rendered_height = estimate_rendered_rows(&lines, layout[1].width.saturating_sub(2) as usize);
+    let max_scroll = rendered_height.saturating_sub(viewport_height) as u16;
+    if state.auto_scroll {
+        state.scroll = max_scroll;
+    } else if state.scroll > max_scroll {
+        state.scroll = max_scroll;
+    }
+
+    let convo = Paragraph::new(lines)
+        .block(Block::default().title("Conversation").borders(Borders::ALL))
+        .wrap(Wrap { trim: false })
+        .scroll((state.scroll, 0));
 
     let input = Paragraph::new(state.input.clone()).block(
         Block::default()
@@ -216,9 +382,15 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
     );
 
     let status_text = if state.waiting {
-        "Ctrl+C: 打断本轮 | Esc: 退出"
+        let spinner = match state.loading_tick % 4 {
+            0 => "/",
+            1 => "-",
+            2 => "\\",
+            _ => "|",
+        };
+        format!("{} 正在处理 Codex 响应...  Ctrl+C: 打断本轮 | Esc: 退出", spinner)
     } else {
-        "Enter: 发送 | Esc: 退出"
+        "Enter: 发送 | Esc: 退出 | ↑/↓: 上下1行 | PgUp/PgDn: 上下10行 | Home/End: 到顶/到底".to_string()
     };
     let status = Paragraph::new(status_text).alignment(Alignment::Left).block(
         Block::default()
@@ -262,7 +434,11 @@ fn start_turn(
         role: Role::Assistant,
         text: String::new(),
     });
+    state.saw_assistant_text = false;
+    state.saw_tool_output = false;
+    state.loading_tick = 0;
     state.waiting = true;
+    state.auto_scroll = true;
     state.status = "waiting for codex".to_string();
     state.stream_rx = Some(stream_rx);
     state.done_rx = Some(done_rx);
@@ -270,14 +446,14 @@ fn start_turn(
 }
 
 fn main() {
-    let (url, trace) = parse_args();
+    let (url, trace, trace_file) = parse_args();
     let mut stdout = io::stdout();
     if let Err(err) = stdout.execute(EnterAlternateScreen) {
         eprintln!("failed to enter alternate screen: {err}");
         return;
     }
     if let Err(err) = terminal::enable_raw_mode() {
-        eprintln!("failed to enter raw mode: {err}");
+        eprintln!("failed to enable raw mode: {err}");
         let _ = stdout.execute(LeaveAlternateScreen);
         return;
     }
@@ -303,7 +479,7 @@ fn main() {
     };
 
     let (client, thread_id) = match rt.block_on(async {
-        let mut cli = CodexChatClient::connect(&url, trace).await?;
+        let mut cli = CodexChatClient::connect(&url, trace, trace_file).await?;
         cli.initialize().await?;
         let thread_id = cli.ensure_thread().await?;
         Ok::<(CodexChatClient, String), String>((cli, thread_id))
@@ -328,6 +504,10 @@ fn main() {
     let mut exit = false;
     while !exit {
         drain_turn_events(&mut state);
+        if state.waiting {
+            state.loading_tick = state.loading_tick.saturating_add(1) % 4;
+        }
+
         if let Err(err) = terminal.draw(|f| ui_draw(f, &mut state)) {
             eprintln!("draw failed: {err}");
             break;
@@ -349,22 +529,17 @@ fn main() {
             }
 
             match key {
-                KeyEvent {
-                    code: KeyCode::Esc,
-                    ..
-                } => {
+                KeyEvent { code: KeyCode::Esc, .. } => {
                     if state.waiting {
-                        state
-                            .messages
-                            .push(Message { role: Role::System, text: "请先结束当前回复再退出".to_string() });
+                        state.messages.push(Message {
+                            role: Role::System,
+                            text: "请先结束当前回复再退出".to_string(),
+                        });
                         continue;
                     }
                     exit = true;
                 }
-                KeyEvent {
-                    code: KeyCode::Enter,
-                    ..
-                } => {
+                KeyEvent { code: KeyCode::Enter, .. } => {
                     let prompt = state.input.trim().to_string();
                     if prompt.is_empty() {
                         continue;
@@ -379,10 +554,7 @@ fn main() {
                         });
                     }
                 }
-                KeyEvent {
-                    code: KeyCode::Backspace,
-                    ..
-                } => {
+                KeyEvent { code: KeyCode::Backspace, .. } => {
                     state.input.pop();
                 }
                 KeyEvent {
@@ -400,6 +572,29 @@ fn main() {
                         });
                         state.status = "sent turn/interrupt".to_string();
                     }
+                }
+                KeyEvent { code: KeyCode::Up, .. } => {
+                    state.auto_scroll = false;
+                    state.scroll = state.scroll.saturating_sub(1);
+                }
+                KeyEvent { code: KeyCode::Down, .. } => {
+                    state.auto_scroll = false;
+                    state.scroll = state.scroll.saturating_add(3);
+                }
+                KeyEvent { code: KeyCode::PageUp, .. } => {
+                    state.auto_scroll = false;
+                    state.scroll = state.scroll.saturating_sub(10);
+                }
+                KeyEvent { code: KeyCode::PageDown, .. } => {
+                    state.auto_scroll = false;
+                    state.scroll = state.scroll.saturating_add(10);
+                }
+                KeyEvent { code: KeyCode::Home, .. } => {
+                    state.auto_scroll = false;
+                    state.scroll = 0;
+                }
+                KeyEvent { code: KeyCode::End, .. } => {
+                    state.auto_scroll = true;
                 }
                 KeyEvent {
                     code: KeyCode::Char(c),

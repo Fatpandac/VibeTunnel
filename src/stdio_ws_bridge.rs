@@ -142,7 +142,7 @@ async fn write_response(out: &mut BufWriter<io::Stdout>, response: RpcResponse) 
         Ok(v) => v,
         Err(err) => {
             let fallback = RpcResponse {
-                jsonrpc: "2.0".to_string(),
+                jsonrpc: Some("2.0".to_string()),
                 id: RpcId::Null,
                 result: None,
                 error: Some(RpcError {
@@ -167,4 +167,3 @@ fn response_id_key(id: &RpcId) -> String {
         RpcId::Null => "null".into(),
     }
 }
-

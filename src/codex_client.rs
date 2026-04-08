@@ -1,10 +1,15 @@
 use crate::{RpcError, RpcId, RpcRequest, RpcResponse};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::sync::{Arc as StdArc, Mutex as StdMutex};
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::{sleep, timeout, Duration};
 use tokio_tungstenite::connect_async;
+
+type TraceWriter = StdArc<StdMutex<File>>;
 
 type PendingMap = std::sync::Arc<
     Mutex<std::collections::HashMap<String, oneshot::Sender<Result<Value, String>>>>,
@@ -22,6 +27,13 @@ pub enum TurnStreamEvent {
     Completed {
         turn_id: String,
         text: String,
+    },
+    Tool {
+        method: String,
+        text: String,
+        command: Option<String>,
+        item_id: Option<String>,
+        done: bool,
     },
     Error {
         turn_id: Option<String>,
@@ -48,11 +60,19 @@ pub struct CodexChatClient {
     pending: PendingMap,
     next_id: i64,
     trace: bool,
+    trace_writer: Option<TraceWriter>,
     thread_id: Option<String>,
 }
 
 impl CodexChatClient {
-    pub async fn connect(url: &str, trace: bool) -> Result<Self, String> {
+    pub async fn connect(url: &str, trace: bool, trace_file: Option<String>) -> Result<Self, String> {
+        let trace_writer = if trace {
+            let path = trace_file.unwrap_or_else(|| "chat-cli-trace.log".to_string());
+            Some(open_trace_writer(&path)?)
+        } else {
+            None
+        };
+        let trace_for_recv = trace_writer.clone();
         let (ws_stream, _) = connect_async(url)
             .await
             .map_err(|err| format!("connect ws failed: {err}"))?;
@@ -82,7 +102,7 @@ impl CodexChatClient {
                 };
 
                 if trace {
-                    println!("[ws-recv raw] {txt}");
+                    trace_log(&trace_for_recv, &format!("[ws-recv raw] {txt}"));
                 }
 
                 let value: Value = match serde_json::from_str(&txt) {
@@ -92,7 +112,7 @@ impl CodexChatClient {
 
                 if is_rpc_response(&value) {
                     if trace {
-                        println!("[ws-recv response] {}", pretty_json(&value));
+                        trace_log(&trace_for_recv, &format!("[ws-recv response] {}", pretty_json(&value)));
                     }
 
                     let key = match response_id_key_from_value(&value) {
@@ -118,9 +138,12 @@ impl CodexChatClient {
 
                 if let Some(method) = value.get("method").and_then(Value::as_str) {
                     if trace {
-                        println!(
-                            "[ws-event] method={method} params={}",
-                            pretty_json_opt(value.get("params"))
+                        trace_log(
+                            &trace_for_recv,
+                            &format!(
+                                "[ws-event] method={method} params={}",
+                                pretty_json_opt(value.get("params"))
+                            ),
                         );
                     }
 
@@ -150,6 +173,7 @@ impl CodexChatClient {
             pending,
             next_id: 0,
             trace,
+            trace_writer,
             thread_id: None,
         })
     }
@@ -178,7 +202,10 @@ impl CodexChatClient {
     pub async fn start_thread(&mut self) -> Result<String, String> {
         let response = self.request("thread/start", json!({})).await?;
         if self.trace {
-            println!("[thread/start raw] {}", pretty_json(&response));
+            trace_log(
+                &self.trace_writer,
+                &format!("[thread/start raw] {}", pretty_json(&response)),
+            );
         }
         let thread_id = extract_thread_id(&response)
             .ok_or_else(|| "thread/start response missing thread.id".to_string())?;
@@ -210,7 +237,7 @@ impl CodexChatClient {
         });
         let result = self.request("turn/start", params).await?;
         if self.trace {
-            println!("[turn/start raw] {}", pretty_json(&result));
+            trace_log(&self.trace_writer, &format!("[turn/start raw] {}", pretty_json(&result)));
         }
 
         let turn_id = extract_turn_id(&result)
@@ -257,8 +284,20 @@ impl CodexChatClient {
 
                     if self.trace {
                         if let Some(raw) = queued_event_to_string(&event) {
-                            println!("[queued event] {:?}", raw);
+                            trace_log(&self.trace_writer, &format!("[queued event] {:?}", raw));
                         }
+                    }
+
+                    let method = method_of_event(&event);
+                    if let Some(tool) = extract_turn_tool_event_text(&event, &turn_id) {
+                        let _ = stream.send(TurnStreamEvent::Tool {
+                            method: method.to_string(),
+                            text: tool.text,
+                            command: tool.command,
+                            item_id: tool.item_id,
+                            done: tool.done,
+                        });
+                        continue;
                     }
 
                     if let Some((chunk, done)) = extract_turn_event_text(&event, &turn_id) {
@@ -327,7 +366,7 @@ impl CodexChatClient {
 
         let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         if self.trace {
-            println!("[ws-send] {payload}");
+            trace_log(&self.trace_writer, &format!("[ws-send] {payload}"));
         }
 
         self.tx
@@ -349,6 +388,28 @@ impl CodexChatClient {
 
     async fn next_event(&mut self) -> Option<ServerEvent> {
         self.events.recv().await
+    }
+}
+
+fn open_trace_writer(path: &str) -> Result<TraceWriter, String> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|err| format!("open trace file failed: {err}"))?;
+    Ok(StdArc::new(StdMutex::new(file)))
+}
+
+fn trace_log(writer: &Option<TraceWriter>, line: &str) {
+    if let Some(file) = writer {
+        let mut guard = match file.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if writeln!(guard, "{line}").is_err() {
+            return;
+        }
+        let _ = guard.flush();
     }
 }
 
@@ -463,15 +524,17 @@ fn extract_turn_event_text(event: &ServerEvent, turn_id: &str) -> Option<(String
                 .get("type")
                 .and_then(Value::as_str)
                 .is_some_and(|ty| ty == "agentMessage");
-            if !is_agent {
-                return None;
-            }
-            let item_text = extract_item_text(item).unwrap_or_default();
-            if !item_text.is_empty() {
-                return Some((item_text, true));
+            if is_agent {
+                let item_text = extract_item_text(item).unwrap_or_default();
+                if !item_text.is_empty() {
+                    return Some((item_text, false));
+                }
             }
         }
-        return Some((text, true));
+        if !text.is_empty() {
+            return Some((text, false));
+        }
+        return None;
     }
 
     if matches!(
@@ -499,6 +562,297 @@ fn extract_turn_event_text(event: &ServerEvent, turn_id: &str) -> Option<(String
     } else {
         None
     }
+}
+
+fn method_of_event(event: &ServerEvent) -> &str {
+    match event {
+        ServerEvent::Notification { method, .. } => method.as_str(),
+        ServerEvent::Request { method, .. } => method.as_str(),
+    }
+}
+
+struct ToolEvent {
+    text: String,
+    command: Option<String>,
+    item_id: Option<String>,
+    done: bool,
+}
+
+fn extract_turn_tool_event_text(event: &ServerEvent, turn_id: &str) -> Option<ToolEvent> {
+    let method = match event {
+        ServerEvent::Notification { method, .. } => method.as_str(),
+        ServerEvent::Request { method, .. } => method.as_str(),
+    };
+
+    let params = match event {
+        ServerEvent::Notification { params, .. } | ServerEvent::Request { params, .. } => params,
+    };
+
+    let item = params.get("item").and_then(Value::as_object);
+    let item_type = item.and_then(|item| item.get("type").and_then(Value::as_str));
+    let is_tool_event = method.starts_with("command/") || item_type == Some("commandExecution");
+
+    if !is_tool_event {
+        return None;
+    }
+
+    if find_turn_in_event(params, turn_id).is_none() {
+        if params.get("turnId").and_then(Value::as_str).is_none() {
+            return None;
+        }
+    }
+
+    let done = method == "item/completed" || method == "command/exec/completed";
+    let item_id = item
+        .and_then(|i| i.get("id").and_then(Value::as_str))
+        .map(std::string::ToString::to_string);
+
+    if let Some(item) = item {
+        let command = item.get("command").and_then(Value::as_str).filter(|cmd| !cmd.trim().is_empty());
+        if let Some(command) = command {
+            if done {
+                if let Some(output) = item
+                    .get("aggregatedOutput")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    return Some(ToolEvent {
+                        text: output.to_string(),
+                        command: Some(command.to_string()),
+                        item_id,
+                        done,
+                    });
+                }
+                if let Some(stdout) = item
+                    .get("stdout")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    return Some(ToolEvent {
+                        text: stdout.to_string(),
+                        command: Some(command.to_string()),
+                        item_id,
+                        done,
+                    });
+                }
+                return Some(ToolEvent {
+                    text: "命令执行完成".to_string(),
+                    command: Some(command.to_string()),
+                    item_id,
+                    done,
+                });
+            }
+            return Some(ToolEvent {
+                text: command.to_string(),
+                command: Some(command.to_string()),
+                item_id,
+                done,
+            });
+        }
+        if let Some(output) = item
+            .get("aggregatedOutput")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return Some(ToolEvent {
+                text: output.to_string(),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+        if let Some(stdout) = item
+            .get("stdout")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return Some(ToolEvent {
+                text: stdout.to_string(),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+        if let Some(stderr) = item
+            .get("stderr")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return Some(ToolEvent {
+                text: format!("stderr: {stderr}"),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+        if let Some(text) = item
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return Some(ToolEvent {
+                text: text.to_string(),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+        if let Some(output) = item
+            .get("output")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return Some(ToolEvent {
+                text: output.to_string(),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+    }
+
+    if let Some(cmd) = params.get("command").and_then(Value::as_str) {
+        if !cmd.trim().is_empty() {
+            return Some(ToolEvent {
+                text: if done {
+                    "命令执行完成".to_string()
+                } else {
+                    cmd.to_string()
+                },
+                command: Some(cmd.to_string()),
+                item_id,
+                done,
+            });
+        }
+    }
+
+    if let Some(actions) = params.get("commandActions").and_then(Value::as_array) {
+        for action in actions {
+            if let Some(cmd) = action.get("command").and_then(Value::as_str) {
+                if !cmd.trim().is_empty() {
+                    return Some(ToolEvent {
+                        text: if done {
+                            "命令执行完成".to_string()
+                        } else {
+                            cmd.to_string()
+                        },
+                        command: Some(cmd.to_string()),
+                        item_id,
+                        done,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(args) = params.get("args").and_then(Value::as_array) {
+        if let Some(cmd) = args
+            .first()
+            .and_then(Value::as_str)
+            .or_else(|| params.get("path").and_then(Value::as_str))
+        {
+            if !cmd.trim().is_empty() {
+                return Some(ToolEvent {
+                    text: format!("参数: {cmd}"),
+                    command: Some(cmd.to_string()),
+                    item_id,
+                    done,
+                });
+            }
+        }
+    }
+
+    if let Some(args) = params.get("commandRequest").and_then(Value::as_object) {
+        if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+            if !cmd.trim().is_empty() {
+                return Some(ToolEvent {
+                    text: cmd.to_string(),
+                    command: Some(cmd.to_string()),
+                    item_id,
+                    done,
+                });
+            }
+        }
+        if let Some(text) = args.get("text").and_then(Value::as_str) {
+            if !text.trim().is_empty() {
+                return Some(ToolEvent {
+                    text: text.to_string(),
+                    command: None,
+                    item_id,
+                    done,
+                });
+            }
+        }
+    }
+
+    if let Some(stdout) = params.get("output").and_then(Value::as_str) {
+        if !stdout.trim().is_empty() {
+            return Some(ToolEvent {
+                text: stdout.to_string(),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+    }
+
+    if let Some(stdout) = params.get("stdout").and_then(Value::as_str) {
+        if !stdout.trim().is_empty() {
+            return Some(ToolEvent {
+                text: stdout.to_string(),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+    }
+
+    if let Some(stderr) = params.get("stderr").and_then(Value::as_str) {
+        if !stderr.trim().is_empty() {
+            return Some(ToolEvent {
+                text: format!("stderr: {stderr}"),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+    }
+
+    if let Some(text) = params.get("text").and_then(Value::as_str) {
+        if !text.trim().is_empty() {
+            return Some(ToolEvent {
+                text: text.to_string(),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+    }
+
+    if let Some(item) = params.get("item") {
+        if let Some(stdout) = item.get("stdout").and_then(Value::as_str) {
+            if !stdout.trim().is_empty() {
+                return Some(ToolEvent {
+                    text: stdout.to_string(),
+                    command: None,
+                    item_id,
+                    done,
+                });
+            }
+        }
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            if !text.trim().is_empty() {
+                return Some(ToolEvent {
+                    text: text.to_string(),
+                    command: None,
+                    item_id,
+                    done,
+                });
+            }
+        }
+    }
+
+    None
 }
 
 fn extract_turn_status(value: &Value) -> Option<String> {
