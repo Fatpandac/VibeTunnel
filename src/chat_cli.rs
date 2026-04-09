@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::io::{self, Write};
@@ -7,7 +7,7 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use codex_stdio_domain_demo::codex_client::{CodexChatClient, TurnStreamEvent};
+use codex_stdio_domain_demo::chat_client::{ChatClient, TurnStreamEvent};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::ExecutableCommand;
@@ -20,7 +20,7 @@ use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEn
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc as tokio_mpsc, Mutex as TokioMutex};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Provider {
     Codex,
     Claude,
@@ -34,6 +34,13 @@ impl Provider {
         }
     }
 
+    fn display_name(&self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+        }
+    }
+
     fn backend_command(&self) -> Vec<String> {
         match self {
             Self::Codex => vec![
@@ -44,15 +51,15 @@ impl Provider {
             ],
             Self::Claude => vec![
                 "claude".to_string(),
-                "app-server".to_string(),
-                "--listen".to_string(),
-                "stdio://".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--".to_string(),
             ],
         }
     }
 
     fn supported(&self) -> bool {
-        matches!(self, Self::Codex)
+        matches!(self, Self::Codex | Self::Claude)
     }
 }
 
@@ -94,6 +101,7 @@ struct AppState {
     split_after_tool_completion: bool,
     next_tool_fallback_id: u64,
     provider: Provider,
+    completed_tool_events: HashSet<String>,
 }
 
 impl Default for AppState {
@@ -116,8 +124,14 @@ impl Default for AppState {
             split_after_tool_completion: false,
             next_tool_fallback_id: 0,
             provider: Provider::Codex,
+            completed_tool_events: HashSet::new(),
         }
     }
+}
+
+fn tool_event_signature(method: &str, key: &str, payload: &str) -> String {
+    let normalized = payload.trim();
+    format!("{method}|{key}|{normalized}")
 }
 
 fn parse_args() -> (String, bool, Option<String>, Option<String>, Option<Provider>, bool, bool) {
@@ -202,19 +216,30 @@ fn parse_provider(raw: &str) -> Option<Provider> {
     }
 }
 
-fn resolve_server_binary() -> Option<PathBuf> {
+fn resolve_server_binary(provider: Provider) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let bin_name = if cfg!(windows) {
-        "ws-codex-server.exe"
+        match provider {
+            Provider::Codex => "ws-codex-server.exe",
+            Provider::Claude => "ws-claude-server.exe",
+        }
     } else {
-        "ws-codex-server"
+        match provider {
+            Provider::Codex => "ws-codex-server",
+            Provider::Claude => "ws-claude-server",
+        }
     };
     Some(dir.join(bin_name))
 }
 
 fn start_local_server(provider: Provider, trace: bool) -> Result<(String, Option<Child>), String> {
-    let server_bin = resolve_server_binary().unwrap_or_else(|| PathBuf::from("ws-codex-server"));
+    let server_bin = resolve_server_binary(provider)
+        .unwrap_or_else(|| if provider == Provider::Codex {
+            PathBuf::from("ws-codex-server")
+        } else {
+            PathBuf::from("ws-claude-server")
+        });
     let mut cmd = StdCommand::new(server_bin);
     cmd.arg("0.0.0.0:9002")
         .arg("--")
@@ -490,89 +515,254 @@ fn markdown_to_lines(raw: &str, color: Color, first_prefix: &str, rest_prefix: &
 }
 
 fn normalize_markdown_text(raw: &str) -> String {
-    let s = raw
+    let text = raw
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace("\\r\\n", "\n")
         .replace("\\n", "\n");
+    let text = normalize_markdown_tables(text);
+    normalize_inline_markers(text)
+}
 
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut idx = 0usize;
-    let mut at_line_start = true;
+fn normalize_markdown_tables(raw: String) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
 
-    while idx < chars.len() {
-        let c = chars[idx];
-        let prev_is_line_start = at_line_start;
+    let mut out = String::new();
+    let mut i = 0usize;
 
-        if c == '\n' {
-            at_line_start = true;
+    while i < lines.len() {
+        let line = lines[i];
+        if i + 1 < lines.len() {
+            let header = parse_table_cells(line);
+            if !header.is_empty()
+                && is_table_separator_row(lines[i + 1])
+                && i + 2 < lines.len()
+                && !parse_table_cells(lines[i + 2]).is_empty()
+            {
+                let mut j = i + 2;
+                while j < lines.len() {
+                    if parse_table_cells(lines[j]).is_empty() {
+                        break;
+                    }
+                    j += 1;
+                }
+
+                if i > 0 && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                let row_count = j - (i + 2);
+                if row_count > 0 {
+                    for r in (i + 2)..j {
+                        let row = parse_table_cells(lines[r]);
+                        if row.is_empty() {
+                            continue;
+                        }
+                        if header.len() >= 2 {
+                            let key = row.first().unwrap_or(&String::new()).clone();
+                            let desc = row
+                                .get(1)
+                                .cloned()
+                                .unwrap_or_else(String::new);
+                            out.push_str(&format!("• {}：{}\n", key, desc));
+                        } else {
+                            out.push_str("• ");
+                            out.push_str(&row.join(" | "));
+                            out.push('\n');
+                        }
+                    }
+                    if j < lines.len() && !lines[j].trim().is_empty() {
+                        out.push('\n');
+                    }
+                }
+
+                i = j;
+                continue;
+            }
+        }
+
+        out.push_str(line);
+        if i + 1 < lines.len() {
             out.push('\n');
-            idx += 1;
-            continue;
         }
-
-        if c == '•' {
-            let needs_newline = !prev_is_line_start && !out.ends_with('\n');
-            if needs_newline {
-                out.push('\n');
-            }
-            out.push('•');
-            if idx + 1 < chars.len() && chars[idx + 1] == ' ' {
-                out.push(' ');
-                idx += 1;
-            } else {
-                out.push(' ');
-            }
-            at_line_start = false;
-            idx += 1;
-            continue;
-        }
-
-        if c == '-' && idx + 1 < chars.len() && chars[idx + 1] == ' ' {
-            if !prev_is_line_start && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push('-');
-            out.push(' ');
-            at_line_start = false;
-            idx += 2;
-            continue;
-        }
-
-        if c == '*' && idx + 1 < chars.len() && chars[idx + 1] == ' ' {
-            if !prev_is_line_start && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push('*');
-            out.push(' ');
-            at_line_start = false;
-            idx += 2;
-            continue;
-        }
-
-        if c.is_ascii_digit()
-            && idx + 2 < chars.len()
-            && chars[idx + 1] == '.'
-            && chars[idx + 2] == ' '
-            && !prev_is_line_start
-            && !out.ends_with('\n')
-        {
-            out.push('\n');
-            out.push(c);
-            out.push('.');
-            out.push(' ');
-            at_line_start = false;
-            idx += 3;
-            continue;
-        }
-
-        out.push(c);
-        idx += 1;
-        at_line_start = c == '\n';
+        i += 1;
     }
 
     out
+}
+
+fn is_table_separator_row(line: &str) -> bool {
+    let trimmed = line.trim().trim_matches('|').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    for part in trimmed.split('|') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if !part.chars().all(|c| c == '-' || c == ':' ) {
+            return false;
+        }
+        if part.chars().all(|c| c == ':') {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn parse_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return Vec::new();
+    }
+
+    let cells: Vec<String> = trimmed
+        .trim_matches('|')
+        .split('|')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if cells.is_empty() {
+        return Vec::new();
+    }
+
+    if cells.len() >= 2 && cells.iter().all(|c| c.chars().all(|ch| ch == '-' || ch == ':')) {
+        return Vec::new();
+    }
+
+    if cells.len() == 1 && cells[0].is_empty() {
+        return Vec::new();
+    }
+
+    cells
+}
+
+fn normalize_inline_markers(raw: String) -> String {
+    let raw = normalize_list_markers(raw, "-");
+    let raw = normalize_list_markers(raw, "*");
+    normalize_ordered_list_markers(raw)
+}
+
+fn normalize_list_markers(raw: String, bullet: &str) -> String {
+    let marker = bullet.chars().next().unwrap_or('-');
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if chars.get(i) == Some(&' ') && i + 2 < chars.len()
+            && chars[i + 1] == marker
+            && chars[i + 2] == ' '
+        {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push(marker);
+            out.push(' ');
+            i += 3;
+            continue;
+        }
+
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn normalize_ordered_list_markers(raw: String) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if chars.get(i) == Some(&' ') {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+
+            if j > i + 1 && j + 1 < chars.len() && chars[j] == '.' && chars[j + 1] == ' ' {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                while i < j + 2 {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn looks_like_command_text(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+
+    text.starts_with("/bin/")
+        || text.starts_with("git ")
+        || text.starts_with("ls ")
+        || text.starts_with("find ")
+        || text.starts_with("cat ")
+        || text.starts_with("pwd")
+        || text.starts_with("echo ")
+        || text.starts_with("bash ")
+        || text.starts_with("sh ")
+        || text.starts_with("zsh ")
+        || text.starts_with("python ")
+        || text.starts_with("cargo ")
+        || text.starts_with("node ")
+        || text.starts_with("npm ")
+        || text.starts_with("pnpm ")
+        || text.starts_with("rg ")
+        || text.starts_with("sed ")
+        || text.starts_with("awk ")
+        || text.starts_with("grep ")
+        || text.starts_with("cmd /c")
+}
+
+fn extract_command_hint_from_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    for line in trimmed.replace('\r', "").lines() {
+        let line = line.trim().trim_matches('`').trim_matches('"').trim_matches('\'');
+        if looks_like_command_text(line) {
+            return Some(line.to_string());
+        }
+        if let Some((_, rhs)) = line.split_once(':') {
+            let rhs = rhs.trim().trim_matches('`').trim_matches('"').trim_matches('\'');
+            if looks_like_command_text(rhs) {
+                return Some(rhs.to_string());
+            }
+        }
+    }
+
+    let compact = trimmed.replace('\n', " ");
+    for token in compact.split_whitespace() {
+        let token = token.trim().trim_matches('`').trim_matches('"').trim_matches('\'');
+        if looks_like_command_text(token) {
+            return Some(token.to_string());
+        }
+    }
+
+    None
 }
 
 fn show_tool_header(messages: &mut Vec<Message>, method: &str, command: &str) {
@@ -593,7 +783,7 @@ fn normalize_tool_output(raw: &str) -> String {
 
 fn extract_tool_output(text: &str) -> Option<&str> {
     let text = text.trim();
-    if text.is_empty() || text == "命令执行完成" {
+    if text.is_empty() {
         None
     } else {
         Some(text)
@@ -601,14 +791,31 @@ fn extract_tool_output(text: &str) -> Option<&str> {
 }
 
 fn append_tool_output(dst: &mut String, chunk: &str) {
-    let chunk = chunk.trim();
+    let chunk = chunk.trim_end_matches('\r').replace('\r', "\n");
     if chunk.is_empty() {
         return;
     }
     if !dst.is_empty() && !dst.ends_with('\n') {
         dst.push('\n');
     }
-    dst.push_str(chunk);
+    dst.push_str(&chunk);
+}
+
+fn normalize_tool_key_value(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        "unknown command".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn resolve_tool_command(command: Option<String>, text_payload: &str) -> String {
+    let command = command.unwrap_or_default();
+    if looks_like_command_text(&command) {
+        return command;
+    }
+    extract_command_hint_from_text(text_payload).unwrap_or_else(|| "unknown command".to_string())
 }
 
 fn push_tool_completion(messages: &mut Vec<Message>, method: &str, command: &str, output: Option<&str>) {
@@ -617,10 +824,7 @@ fn push_tool_completion(messages: &mut Vec<Message>, method: &str, command: &str
         let output = normalize_tool_output(output);
         if !output.trim().is_empty() {
             text.push('\n');
-            text.push_str("```text\n");
             text.push_str(&output);
-            text.push('\n');
-            text.push_str("```");
         }
     }
 
@@ -682,73 +886,156 @@ fn drain_turn_events(state: &mut AppState) {
                         item_id,
                         done: tool_done,
                     } => {
-                        let key = match item_id {
-                            Some(id) => id,
+                        let command = resolve_tool_command(command, &text);
+                        let key = match item_id.as_ref() {
+                            Some(id) => id.clone(),
                             None => {
-                                fallback_id = fallback_id.saturating_add(1);
-                                format!("{method}:#{fallback_id}")
+                                let normalized = normalize_tool_key_value(&command);
+                                if normalized == "unknown command" {
+                                    fallback_id = fallback_id.saturating_add(1);
+                                    format!("{method}:{fallback_id}")
+                                } else {
+                                    format!("{method}:{normalized}")
+                                }
                             }
                         };
-
-                        let command = command.unwrap_or_else(|| "unknown command".to_string());
                         let text_payload = text;
                         let output_from_event = extract_tool_output(&text_payload);
+                        let completed_output = match output_from_event {
+                            Some("命令执行完成") => None,
+                            other => other,
+                        };
                         if tool_done {
-                            if let Some(run) = state.tool_runs.remove(&key) {
-                                let command = if run.command.is_empty() {
-                                    command.clone()
-                                } else {
-                                    run.command
-                                };
+                            let completion_signature =
+                                tool_event_signature(&method, &key, completed_output.unwrap_or(""));
+                            let mut run = state.tool_runs.remove(&key);
+                            if run.is_none() && item_id.is_none() {
+                                let fallback_key = state
+                                    .tool_runs
+                                    .iter()
+                                    .find_map(|(run_key, run)| {
+                                        if run.command == command {
+                                            Some(run_key.clone())
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                if let Some(fallback_key) = fallback_key {
+                                    run = state.tool_runs.remove(&fallback_key);
+                                }
+                            }
+
+                            if let Some(mut run) = run {
+                                if state.completed_tool_events.contains(&completion_signature) {
+                                    continue;
+                                }
+                                if run.command.is_empty() {
+                                    run.command = command;
+                                }
+                                if run.command.is_empty() {
+                                    run.command = "unknown command".to_string();
+                                }
                                 let mut output = run.output;
-                                if let Some(chunk) = output_from_event {
+                                if let Some(chunk) = completed_output {
                                     if !output.trim().is_empty() && output.ends_with(chunk) {
-                                        // 只在非重复时追加，避免 codex 先回填完整 output 时出现重复
+                                        // 避免重复追加已回传的完整文本
                                     } else {
                                         append_tool_output(&mut output, chunk);
                                     }
                                 }
+                                if !run.started {
+                                    show_tool_header(
+                                        &mut state.messages,
+                                        &method,
+                                        &run.command,
+                                    );
+                                    run.started = true;
+                                }
                                 push_tool_completion(
                                     &mut state.messages,
                                     &method,
-                                    command.as_str(),
+                                    &run.command,
                                     Some(output.trim()),
                                 );
-                            } else {
-                                push_tool_completion(
-                                    &mut state.messages,
-                                    &method,
-                                    &command,
-                                    output_from_event,
-                                );
+                                state
+                                    .completed_tool_events
+                                    .insert(completion_signature);
+                            } else if !matches!(command.as_str(), "unknown command") {
+                                if !state.completed_tool_events.contains(&completion_signature) {
+                                    show_tool_header(&mut state.messages, &method, &command);
+                                    push_tool_completion(
+                                        &mut state.messages,
+                                        &method,
+                                        &command,
+                                        completed_output,
+                                    );
+                                    state
+                                        .completed_tool_events
+                                        .insert(completion_signature);
+                                }
+                            } else if let Some(output) = completed_output {
+                                if !output.trim().is_empty() {
+                                    if !state.completed_tool_events.contains(&completion_signature) {
+                                        push_tool_completion(
+                                            &mut state.messages,
+                                            &method,
+                                            "unknown command",
+                                            Some(output),
+                                        );
+                                        state
+                                            .completed_tool_events
+                                            .insert(completion_signature);
+                                    }
+                                }
                             }
                             state.split_after_tool_completion = true;
                             state.saw_tool_output = true;
                             had_event = true;
                             continue;
                         }
+                            if state
+                                .completed_tool_events
+                                .contains(&tool_event_signature(&method, &key, &text_payload))
+                        {
+                            continue;
+                        }
 
-                        let run = state.tool_runs.entry(key).or_default();
+                        let run = state.tool_runs.entry(key.clone()).or_default();
                         if run.command.is_empty() {
                             run.command = command.clone();
                         }
-
+                        if run.command.is_empty()
+                            && output_from_event.is_some_and(|chunk| looks_like_command_text(chunk))
+                        {
+                            if let Some(chunk) = output_from_event {
+                                run.command = chunk.to_string();
+                            }
+                        }
                         if let Some(cmd_echo) = output_from_event {
-                            if cmd_echo != run.command.as_str() {
+                            if !cmd_echo.eq_ignore_ascii_case(&run.command) {
                                 append_tool_output(&mut run.output, cmd_echo);
                             }
                         }
-
+                        if run.command.is_empty() {
+                            run.command = extract_command_hint_from_text(&text_payload)
+                                .unwrap_or_default();
+                        }
                         if !run.started {
                             let command_for_title = if run.command.is_empty() {
-                                "unknown command".to_string()
+                                if command.is_empty() {
+                                    "unknown command"
+                                } else {
+                                    command.as_str()
+                                }
                             } else {
-                                run.command.clone()
+                                run.command.as_str()
                             };
-                            show_tool_header(&mut state.messages, &method, &command_for_title);
+                            show_tool_header(&mut state.messages, &method, command_for_title);
                             run.started = true;
+                            let _ = state
+                                .completed_tool_events
+                                .insert(tool_event_signature(&method, &key, ""));
                         }
-
                         state.saw_tool_output = true;
                         had_event = true;
                         continue;
@@ -786,7 +1073,7 @@ fn drain_turn_events(state: &mut AppState) {
                     if !state.saw_assistant_text && !state.saw_tool_output {
                         state.messages.push(Message {
                             role: Role::System,
-                            text: "codex 当前轮没有可展示文本（可能尚未产出可读回复）".to_string(),
+                            text: "当前轮没有可展示文本（可能尚未产出可读回复）".to_string(),
                         });
                     }
                 } else if !state.saw_assistant_text {
@@ -826,9 +1113,11 @@ fn drain_turn_events(state: &mut AppState) {
         state.loading_tick = 0;
         state.tool_runs.clear();
         state.auto_scroll = true;
+        state.completed_tool_events.clear();
     }
 
     if had_event && state.waiting {
+        state.auto_scroll = true;
         state.auto_scroll = true;
     }
 }
@@ -857,7 +1146,7 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
     for msg in &state.messages {
         let (prefix, color) = match msg.role {
             Role::User => ("你", Color::Cyan),
-            Role::Assistant => ("codex", Color::Green),
+            Role::Assistant => (state.provider.display_name(), Color::Green),
             Role::System => ("sys", Color::Yellow),
         };
         let first_prefix = format!("{prefix}: ");
@@ -889,7 +1178,7 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
             .borders(Borders::ALL),
     );
 
-    let provider = state.provider.as_str();
+    let provider = state.provider.display_name();
     let thread_hint = state
         .thread_id
         .as_deref()
@@ -902,7 +1191,9 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
             2 => "\\",
             _ => "|",
         };
-        format!("{thread_hint} | provider={provider} | {spinner} 正在处理 {provider} 响应...  Ctrl+C: 打断本轮 | Esc: 退出")
+        format!(
+            "{thread_hint} | provider={provider} | {spinner} 正在处理 {provider} 响应...  Ctrl+C: 打断本轮 | Esc: 退出"
+        )
     } else {
         format!(
             "{thread_hint} | provider={provider} | Enter: 发送 | Esc: 退出 | ↑/↓: 上下1行 | PgUp/PgDn: 上下10行 | Home/End: 到顶/到底"
@@ -921,7 +1212,7 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
 
 fn start_turn(
     rt: &Runtime,
-    client: &Arc<TokioMutex<CodexChatClient>>,
+    client: &Arc<TokioMutex<ChatClient>>,
     thread_id: &str,
     prompt: String,
     state: &mut AppState,
@@ -947,17 +1238,13 @@ fn start_turn(
         role: Role::User,
         text: prompt,
     });
-    state.messages.push(Message {
-        role: Role::Assistant,
-        text: String::new(),
-    });
     state.split_after_tool_completion = false;
     state.saw_assistant_text = false;
     state.saw_tool_output = false;
     state.loading_tick = 0;
     state.waiting = true;
     state.auto_scroll = true;
-    state.status = "waiting for codex".to_string();
+    state.status = "waiting for provider".to_string();
     state.stream_rx = Some(stream_rx);
     state.done_rx = Some(done_rx);
     state.turn_id = None;
@@ -985,7 +1272,7 @@ fn main() {
         match start_local_server(provider, trace) {
             Ok((local_url, child)) => (local_url, child),
             Err(err) => {
-                eprintln!("start local ws-codex-server failed: {err}");
+                eprintln!("start local ws-server failed: {err}");
                 return;
             }
         }
@@ -1037,7 +1324,7 @@ fn main() {
     let requested_thread = cli_thread_id;
 
     let (client, thread_id, reused_session) = match rt.block_on(async {
-        let mut cli = CodexChatClient::connect(&url, trace, trace_file).await?;
+        let mut cli = ChatClient::connect(&url, trace, trace_file).await?;
         cli.initialize().await?;
         let mut reused_session = false;
         let thread_id = if let Some(thread_id) = requested_thread.clone() {
@@ -1053,15 +1340,13 @@ fn main() {
         } else {
             cli.start_thread().await?
         };
-        Ok::<(CodexChatClient, String, bool), String>((cli, thread_id, reused_session))
+        Ok::<(ChatClient, String, bool), String>((cli, thread_id, reused_session))
     }) {
         Ok(v) => v,
         Err(err) => {
             if let Some(req) = requested_thread {
-                eprintln!("connect failed while resuming thread {req}: {err}");
-                eprintln!(
-                    "提示：该 thread 当前不可恢复或未加载，已保持失败信息返回。可尝试先不带 --thread-id 重新建新对话。"
-                );
+                eprintln!("resume thread failed: {err}");
+                eprintln!("thread-id: {req}");
             } else {
                 eprintln!("connect failed: {err}");
             }
@@ -1079,7 +1364,7 @@ fn main() {
         role: Role::System,
         text: format!(
             "已连接 {}，输入消息，回车发送。thread：{thread_id} ({})",
-            provider.as_str(),
+            provider.display_name(),
             if reused_session { "恢复 thread" } else { "新建 thread" }
         ),
     });
