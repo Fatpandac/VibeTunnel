@@ -51,3 +51,19 @@ chat-core = { path = "crates/chat-core", default-features = false, features = ["
 
 ## Notes
 - `chat_client.rs` is now a thin re-export adapter for `chat-core`, and `chat_cli.rs` only owns the TUI layer.
+
+## Browser/WASM 示例
+
+`examples/wasm-chat` 提供了一个最小网页示例，实现：
+- 在浏览器中初始化 `WasmChatClient`
+- 连接 `vts` WebSocket 网关
+- 发送消息并显示返回文本
+- 读取当前 `thread_id` 用于后续恢复
+
+```bash
+cd examples/wasm-chat
+wasm-pack build --target web --out-dir pkg
+python3 -m http.server 8080
+```
+
+打开 `http://127.0.0.1:8080/index.html`。

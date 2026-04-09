@@ -1,0 +1,119 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>VibeTunnel WASM Chat Example</title>
+    <style>
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        max-width: 900px;
+        margin: 2rem auto;
+      }
+      #conversation {
+        white-space: pre-wrap;
+        border: 1px solid #ccc;
+        padding: 1rem;
+        min-height: 260px;
+        margin-bottom: 1rem;
+        border-radius: 6px;
+      }
+      textarea {
+        width: 100%;
+      }
+      button {
+        margin-top: 0.5rem;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>VibeTunnel WASM Chat</h1>
+    <p>
+      先启动 vts：<code>cargo run --bin vts -- 127.0.0.1:9002</code>，
+      然后执行 <code>wasm-pack build --target web</code>。
+    </p>
+    <div>
+      <label>WebSocket:</label>
+      <input id="url" type="text" style="width: 420px" value="ws://127.0.0.1:9002" />
+      <label style="margin-left: 1rem;">Provider:</label>
+      <select id="provider">
+        <option value="codex" selected>codex</option>
+        <option value="claude">claude</option>
+      </select>
+    </div>
+    <div>
+      <label>Thread ID（可选）:</label>
+      <input id="thread" type="text" style="width: 420px" />
+      <button id="connect">连接</button>
+    </div>
+
+    <div id="conversation"></div>
+
+    <textarea id="input" rows="3" placeholder="请输入你的问题"></textarea>
+    <button id="send" disabled>发送</button>
+    <div>状态：<span id="status">未连接</span></div>
+
+    <script type="module">
+      import init, { connect, ping, WasmChatClient } from './pkg/wasm_chat_example.js';
+
+      let client = null;
+      const $ = (id) => document.getElementById(id);
+      const convo = $('conversation');
+      const status = $('status');
+
+      function log(msg) {
+        const line = document.createElement('div');
+        line.textContent = msg;
+        convo.appendChild(line);
+        convo.scrollTop = convo.scrollHeight;
+      }
+
+      async function ensureInit() {
+        if (window.__vibeWasmInit) {
+          return;
+        }
+        await init();
+        ping();
+        window.__vibeWasmInit = true;
+      }
+
+      $('connect').addEventListener('click', async () => {
+        await ensureInit();
+        const url = $('url').value || 'ws://127.0.0.1:9002';
+        const provider = $('provider').value || 'codex';
+        const thread_id = $('thread').value.trim() || null;
+
+        try {
+          status.textContent = '连接中...';
+          client = await WasmChatClient.connect(url, provider, thread_id, false);
+          status.textContent = `已连接（provider=${client.provider_name()}，thread=${client.thread_id()}）`;
+          $('send').disabled = false;
+          log(`连接成功（线程: ${client.thread_id()}）`);
+        } catch (err) {
+          console.error(err);
+          status.textContent = `连接失败：${err}`;
+        }
+      });
+
+      $('send').addEventListener('click', async () => {
+        if (!client) {
+          return;
+        }
+        const prompt = $('input').value.trim();
+        if (!prompt) return;
+
+        $('input').value = '';
+        log(`你: ${prompt}`);
+        status.textContent = '发送中...';
+        try {
+          const text = await client.ask(prompt);
+          log(`助手: ${text}`);
+          status.textContent = `完成（线程: ${client.thread_id()}）`;
+        } catch (err) {
+          console.error(err);
+          log(`助手错误: ${err}`);
+          status.textContent = '发送失败';
+        }
+      });
+    </script>
+  </body>
+</html>
