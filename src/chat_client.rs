@@ -54,7 +54,7 @@ enum ServerEvent {
 }
 
 #[derive(Debug)]
-pub struct CodexChatClient {
+pub struct ChatClient {
     tx: mpsc::UnboundedSender<String>,
     events: mpsc::UnboundedReceiver<ServerEvent>,
     pending: PendingMap,
@@ -64,7 +64,7 @@ pub struct CodexChatClient {
     thread_id: Option<String>,
 }
 
-impl CodexChatClient {
+impl ChatClient {
     pub async fn connect(url: &str, trace: bool, trace_file: Option<String>) -> Result<Self, String> {
         let trace_writer = if trace {
             let path = trace_file.unwrap_or_else(|| "chat-cli-trace.log".to_string());
@@ -343,6 +343,30 @@ impl CodexChatClient {
 
                     let method = method_of_event(&event);
                     if let Some(tool) = extract_turn_tool_event_text(&event, &turn_id) {
+                        if self.trace {
+                            let item_id = tool
+                                .item_id
+                                .as_deref()
+                                .unwrap_or("<none>");
+                            let command = tool
+                                .command
+                                .as_deref()
+                                .unwrap_or("unknown");
+                            let text = tool
+                                .text
+                                .replace('\n', "\\n")
+                                .chars()
+                                .take(220)
+                                .collect::<String>();
+                            trace_log(
+                                &self.trace_writer,
+                                &format!(
+                                    "[tool-event] method={method} item_id={item_id} done={} command={command} text={text}",
+                                    tool.done
+                                ),
+                            );
+                        }
+
                         let _ = stream.send(TurnStreamEvent::Tool {
                             method: method.to_string(),
                             text: tool.text,
@@ -355,16 +379,6 @@ impl CodexChatClient {
 
                     if let Some((chunk, done)) = extract_turn_event_text(&event, &turn_id) {
                         let chunk = strip_input_echo_prefix(&chunk, input);
-                        if chunk.is_empty() {
-                            if done {
-                                let _ = stream.send(TurnStreamEvent::Completed {
-                                    turn_id: turn_id.clone(),
-                                    text: accumulated.clone(),
-                                });
-                                return Ok(accumulated);
-                            }
-                            continue;
-                        }
                         let append = merge_stream_chunk(&accumulated, &chunk);
                         if !append.is_empty() {
                             accumulated.push_str(&append);
@@ -374,9 +388,27 @@ impl CodexChatClient {
                                 text: append,
                             });
                         }
+
                         if done {
-                            if !has_streamed && !fallback.is_empty() && accumulated.is_empty() {
-                                accumulated = fallback.clone();
+                            if !has_streamed {
+                                let replay = if !accumulated.is_empty() {
+                                    accumulated.clone()
+                                } else if !fallback.is_empty() {
+                                    fallback.clone()
+                                } else {
+                                    chunk.clone()
+                                };
+
+                                if !replay.is_empty() {
+                                    accumulated = replay.clone();
+                                    for piece in split_text_chunks(&replay, 24) {
+                                        let _ = stream.send(TurnStreamEvent::Delta {
+                                            turn_id: turn_id.clone(),
+                                            text: piece,
+                                        });
+                                    }
+                                    has_streamed = true;
+                                }
                             }
                             let _ = stream.send(TurnStreamEvent::Completed {
                                 turn_id: turn_id.clone(),
@@ -580,12 +612,12 @@ fn extract_turn_event_text(event: &ServerEvent, turn_id: &str) -> Option<(String
             if is_agent {
                 let item_text = extract_item_text(item).unwrap_or_default();
                 if !item_text.is_empty() {
-                    return Some((item_text, false));
+                    return Some((item_text, true));
                 }
             }
         }
         if !text.is_empty() {
-            return Some((text, false));
+            return Some((text, true));
         }
         return None;
     }
@@ -643,19 +675,36 @@ fn extract_turn_tool_event_text(event: &ServerEvent, turn_id: &str) -> Option<To
 
     let item = params.get("item").and_then(Value::as_object);
     let item_type = item.and_then(|item| item.get("type").and_then(Value::as_str));
-    let is_tool_event = method.starts_with("command/") || item_type == Some("commandExecution");
+    let command_like_type = item_type
+        .is_some_and(|ty| ty.contains("command") || ty.contains("tool"));
+    let is_tool_event = method.starts_with("command/")
+        || method.starts_with("tool/")
+        || method.contains("tool")
+        || item_type == Some("commandExecution")
+        || command_like_type
+        || looks_like_tool_payload(params);
 
     if !is_tool_event {
         return None;
     }
 
-    if find_turn_in_event(params, turn_id).is_none() {
-        if params.get("turnId").and_then(Value::as_str).is_none() {
-            return None;
-        }
+    if find_turn_in_event(params, turn_id).is_none()
+        && !looks_like_tool_payload(params)
+        && params.get("turnId").and_then(Value::as_str).is_none()
+    {
+        return None;
     }
 
-    let done = method == "item/completed" || method == "command/exec/completed";
+    let status = params
+        .get("status")
+        .or_else(|| item.and_then(|i| i.get("status")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let done = method == "item/completed"
+        || method == "command/exec/completed"
+        || method == "tool_result"
+        || status == "completed";
     let item_id = item
         .and_then(|i| i.get("id").and_then(Value::as_str))
         .map(std::string::ToString::to_string);
@@ -762,6 +811,20 @@ fn extract_turn_tool_event_text(event: &ServerEvent, turn_id: &str) -> Option<To
                 done,
             });
         }
+        if let Some(cmd) = find_command_text(&Value::Object(item.clone()))
+            .filter(|cmd| !cmd.trim().is_empty())
+        {
+            return Some(ToolEvent {
+                text: if done {
+                    "命令执行完成".to_string()
+                } else {
+                    cmd.clone()
+                },
+                command: Some(cmd),
+                item_id,
+                done,
+            });
+        }
     }
 
     if let Some(cmd) = params.get("command").and_then(Value::as_str) {
@@ -773,6 +836,63 @@ fn extract_turn_tool_event_text(event: &ServerEvent, turn_id: &str) -> Option<To
                     cmd.to_string()
                 },
                 command: Some(cmd.to_string()),
+                item_id,
+                done,
+            });
+        }
+    }
+
+    if let Some(tool_output) = params
+        .get("tool_output")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+    {
+        return Some(ToolEvent {
+            text: tool_output.to_string(),
+            command: None,
+            item_id,
+            done,
+        });
+    }
+
+    if let Some(output) = params.get("result").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) {
+        return Some(ToolEvent {
+            text: output.to_string(),
+            command: None,
+            item_id,
+            done,
+        });
+    }
+
+    if let Some(result) = params.get("tool_result") {
+        if let Some(output) = result.get("content").and_then(Value::as_str) {
+            if !output.trim().is_empty() {
+                return Some(ToolEvent {
+                    text: output.to_string(),
+                    command: None,
+                    item_id,
+                    done,
+                });
+            }
+        }
+    }
+
+    if let Some(item) = item {
+        if let Some(res) = item.get("tool_output")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return Some(ToolEvent {
+                text: res.to_string(),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+        if let Some(res) = item.get("result").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) {
+            return Some(ToolEvent {
+                text: res.to_string(),
+                command: None,
                 item_id,
                 done,
             });
@@ -849,16 +969,16 @@ fn extract_turn_tool_event_text(event: &ServerEvent, turn_id: &str) -> Option<To
         }
     }
 
-    if let Some(stdout) = params.get("stdout").and_then(Value::as_str) {
-        if !stdout.trim().is_empty() {
-            return Some(ToolEvent {
-                text: stdout.to_string(),
-                command: None,
-                item_id,
-                done,
-            });
+        if let Some(stdout) = params.get("stdout").and_then(Value::as_str) {
+            if !stdout.trim().is_empty() {
+                return Some(ToolEvent {
+                    text: stdout.to_string(),
+                    command: None,
+                    item_id,
+                    done,
+                });
+            }
         }
-    }
 
     if let Some(stderr) = params.get("stderr").and_then(Value::as_str) {
         if !stderr.trim().is_empty() {
@@ -905,7 +1025,154 @@ fn extract_turn_tool_event_text(event: &ServerEvent, turn_id: &str) -> Option<To
         }
     }
 
-    None
+    if let Some(cmd) = find_command_text(params).filter(|cmd| !cmd.trim().is_empty()) {
+        return Some(ToolEvent {
+            text: if done {
+                "命令执行完成".to_string()
+            } else {
+                cmd.clone()
+            },
+            command: Some(cmd),
+            item_id,
+            done,
+        });
+    }
+
+    Some(ToolEvent {
+        text: if done {
+            "命令事件完成".to_string()
+        } else {
+            "命令事件开始".to_string()
+        },
+        command: None,
+        item_id,
+        done,
+    })
+}
+
+fn looks_like_command_text(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+
+    text.starts_with("/bin/")
+        || text.starts_with("git ")
+        || text.starts_with("ls ")
+        || text.starts_with("find ")
+        || text.starts_with("cat ")
+        || text.starts_with("pwd")
+        || text.starts_with("echo ")
+        || text.starts_with("bash ")
+        || text.starts_with("sh ")
+        || text.starts_with("zsh ")
+        || text.starts_with("python ")
+        || text.starts_with("cargo ")
+        || text.starts_with("node ")
+        || text.starts_with("npm ")
+        || text.starts_with("pnpm ")
+        || text.starts_with("rg ")
+        || text.starts_with("sed ")
+        || text.starts_with("awk ")
+        || text.starts_with("grep ")
+        || text.starts_with("cmd /c")
+        || text.starts_with("xargs ")
+        || text.starts_with("mkdir ")
+        || text.starts_with("rm ")
+        || text.starts_with("cp ")
+        || text.starts_with("mv ")
+        || text.starts_with("touch ")
+        || text.starts_with("git log")
+}
+
+fn sanitize_command_text(value: &str) -> Option<String> {
+    let candidate = value
+        .trim()
+        .trim_matches('`')
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_string();
+    if looks_like_command_text(&candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn find_command_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            if let Some(cmd) = map
+                .get("command")
+                .and_then(Value::as_str)
+                .and_then(sanitize_command_text)
+            {
+                return Some(cmd);
+            }
+            if let Some(cmd) = map
+                .get("commandLine")
+                .and_then(Value::as_str)
+                .and_then(sanitize_command_text)
+            {
+                return Some(cmd);
+            }
+            if let Some(actions) = map.get("commandActions").and_then(Value::as_array) {
+                for action in actions {
+                    if let Some(cmd) = action
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .and_then(sanitize_command_text)
+                    {
+                        return Some(cmd);
+                    }
+                }
+            }
+            if let Some(request) = map.get("commandRequest").and_then(Value::as_object) {
+                if let Some(cmd) = request
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_command_text)
+                {
+                    return Some(cmd);
+                }
+                if let Some(cmd) = request
+                    .get("input")
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_command_text)
+                {
+                    return Some(cmd);
+                }
+            }
+            if let Some(cmd) = map.get("text").and_then(Value::as_str).and_then(sanitize_command_text) {
+                return Some(cmd);
+            }
+
+            for value in map.values() {
+                if let Some(cmd) = find_command_text(value) {
+                    return Some(cmd);
+                }
+            }
+
+            None
+        }
+        Value::Array(values) => {
+            for value in values {
+                if let Some(cmd) = find_command_text(value) {
+                    return Some(cmd);
+                }
+            }
+            None
+        }
+        Value::String(v) => sanitize_command_text(v),
+        _ => None,
+    }
+}
+
+fn looks_like_tool_payload(params: &Value) -> bool {
+    params.get("command").is_some()
+        || params.get("commandLine").is_some()
+        || params.get("commandActions").is_some()
+        || params.get("commandRequest").is_some()
 }
 
 fn extract_turn_status(value: &Value) -> Option<String> {
@@ -1073,6 +1340,35 @@ fn merge_stream_chunk(existing: &str, chunk: &str) -> String {
         return String::new();
     }
     chunk.to_string()
+}
+
+fn split_text_chunks(text: &str, chunk_size: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    if text.is_empty() {
+        return chunks;
+    }
+
+    let mut start = 0;
+    let chars: Vec<char> = text.chars().collect();
+    while start < chars.len() {
+        let mut end = usize::min(start + chunk_size, chars.len());
+        while end < chars.len() && chars[end - 1] != '\n' && chars[end - 1] != '。' && chars[end - 1] != '！'
+            && chars[end - 1] != '？' && chars[end - 1] != '；' && chars[end - 1] != '，'
+        {
+            end -= 1;
+            if end <= start {
+                end = usize::min(start + chunk_size, chars.len());
+                break;
+            }
+        }
+
+        let chunk: String = chars[start..end].iter().collect();
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
+        start = end;
+    }
+    chunks
 }
 
 fn strip_input_echo_prefix(chunk: &str, input: &str) -> String {

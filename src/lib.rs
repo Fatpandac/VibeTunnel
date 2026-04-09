@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-pub mod codex_client;
+pub mod chat_client;
+
+pub use chat_client::ChatClient;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(untagged)]

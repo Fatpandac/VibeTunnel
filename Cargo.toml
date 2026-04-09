@@ -20,3 +20,7 @@ path = "src/ws_codex_server.rs"
 [[bin]]
 name = "chat-cli"
 path = "src/chat_cli.rs"
+
+[[bin]]
+name = "ws-claude-server"
+path = "src/ws_claude_server.rs"
