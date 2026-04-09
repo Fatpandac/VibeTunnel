@@ -14,36 +14,8 @@ ratatui = "0.26"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["simd"] }
 
 [[bin]]
-name = "stdio-domain-server"
-path = "src/server.rs"
-
-[[bin]]
-name = "stdio-domain-client"
-path = "src/client.rs"
-
-[[bin]]
-name = "ws-domain-server"
-path = "src/ws_server.rs"
-
-[[bin]]
-name = "ws-domain-client"
-path = "src/ws_client.rs"
-
-[[bin]]
-name = "stdio-ws-bridge"
-path = "src/stdio_ws_bridge.rs"
-
-[[bin]]
-name = "ws-chat-client"
-path = "src/ws_chat_client.rs"
-
-[[bin]]
 name = "ws-codex-server"
 path = "src/ws_codex_server.rs"
-
-[[bin]]
-name = "ws-codex-chat-client"
-path = "src/ws_codex_chat_client.rs"
 
 [[bin]]
 name = "chat-cli"
