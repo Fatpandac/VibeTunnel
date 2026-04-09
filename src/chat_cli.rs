@@ -50,6 +50,10 @@ impl Provider {
             ],
         }
     }
+
+    fn supported(&self) -> bool {
+        matches!(self, Self::Codex)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -970,6 +974,11 @@ fn main() {
         explicit_url,
     ) = parse_args();
     let provider = provider.unwrap_or(Provider::Codex);
+    if !provider.supported() {
+        eprintln!("provider '{}' is currently not supported yet.", provider.as_str());
+        return;
+    }
+
     let (url, server_child) = if explicit_url || !provider_requested {
         (url, None)
     } else {

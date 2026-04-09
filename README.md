@@ -25,7 +25,8 @@ cargo run --bin chat-cli -- ws://127.0.0.1:9002
 
 You can optionally pass:
 - `--thread-id <id>` to restore a specific thread by id.
-- `--provider <codex|claude>` to start a local websocket server using the selected backend (`claude` maps to `claude app-server`).
+- `--provider <codex|claude>` to mark the target provider.
+- `claude` is currently not implemented yet and will show a clear unsupported message.
 - `--trace` to write websocket trace logs to `chat-cli-trace.log`.
 - `--trace-file <path>` to specify a custom trace file path.
 
