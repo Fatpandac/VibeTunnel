@@ -81,12 +81,11 @@ impl Default for AppState {
     }
 }
 
-fn parse_args() -> (String, bool, Option<String>, Option<String>, bool) {
+fn parse_args() -> (String, bool, Option<String>, Option<String>) {
     let mut url = "ws://127.0.0.1:9002".to_string();
     let mut trace = false;
     let mut trace_file = None;
     let mut thread_id = None;
-    let mut force_new_thread = false;
     let mut args = std::env::args().skip(1).peekable();
 
     while let Some(arg) = args.next() {
@@ -106,7 +105,7 @@ fn parse_args() -> (String, bool, Option<String>, Option<String>, bool) {
             trace_file = Some(arg["--trace-file=".len()..].to_string());
             continue;
         }
-        if arg == "--thread-id" || arg == "--session-id" {
+        if arg == "--thread-id" {
             if let Some(next) = args.next() {
                 thread_id = Some(next);
             }
@@ -116,21 +115,11 @@ fn parse_args() -> (String, bool, Option<String>, Option<String>, bool) {
             thread_id = Some(arg["--thread-id=".len()..].to_string());
             continue;
         }
-        if arg == "--resume-thread-id" {
-            if let Some(next) = args.next() {
-                thread_id = Some(next);
-            }
-            continue;
-        }
-        if arg == "--new-thread" || arg == "--new-session" {
-            force_new_thread = true;
-            continue;
-        }
         if !arg.starts_with('-') {
             url = arg;
         }
     }
-    (url, trace, trace_file, thread_id, force_new_thread)
+    (url, trace, trace_file, thread_id)
 }
 
 fn session_file_path() -> PathBuf {
@@ -140,19 +129,6 @@ fn session_file_path() -> PathBuf {
     Path::new(&home)
         .join(".vibetunnel")
         .join("chat_cli_session")
-}
-
-fn load_last_thread_id() -> Option<String> {
-    fs::read_to_string(session_file_path())
-        .ok()
-        .and_then(|s| {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        })
 }
 
 fn save_last_thread_id(thread_id: &str) {
@@ -363,15 +339,17 @@ fn markdown_to_lines(raw: &str, color: Color, first_prefix: &str, rest_prefix: &
                 }
             }
             MdEvent::SoftBreak | MdEvent::HardBreak => {
-                push_with_prefix(
-                    &mut lines,
-                    &mut current,
-                    &mut is_first_line,
-                    &first_prefix,
-                    &rest_prefix,
-                    &base_style,
-                );
-                current.clear();
+                if !current.is_empty() {
+                    push_with_prefix(
+                        &mut lines,
+                        &mut current,
+                        &mut is_first_line,
+                        &first_prefix,
+                        &rest_prefix,
+                        &base_style,
+                    );
+                    current.clear();
+                }
             }
             MdEvent::Rule => {
                 current.push(Span::styled("—".repeat(3), current_style(&style_stack)));
@@ -803,10 +781,10 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
             .borders(Borders::ALL),
     );
 
-    let session_hint = state
+    let thread_hint = state
         .thread_id
         .as_deref()
-        .map_or_else(|| "session: <none>".to_string(), |id| format!("session: {id}"));
+        .map_or_else(|| "thread: <none>".to_string(), |id| format!("thread: {id}"));
 
     let status_text = if state.waiting {
         let spinner = match state.loading_tick % 4 {
@@ -815,10 +793,10 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
             2 => "\\",
             _ => "|",
         };
-        format!("{session_hint} | {spinner} 正在处理 Codex 响应...  Ctrl+C: 打断本轮 | Esc: 退出")
+        format!("{thread_hint} | {spinner} 正在处理 Codex 响应...  Ctrl+C: 打断本轮 | Esc: 退出")
     } else {
         format!(
-            "{session_hint} | Enter: 发送 | Esc: 退出 | ↑/↓: 上下1行 | PgUp/PgDn: 上下10行 | Home/End: 到顶/到底"
+            "{thread_hint} | Enter: 发送 | Esc: 退出 | ↑/↓: 上下1行 | PgUp/PgDn: 上下10行 | Home/End: 到顶/到底"
         )
     };
     let status = Paragraph::new(status_text).alignment(Alignment::Left).block(
@@ -848,10 +826,11 @@ fn start_turn(
     let client = Arc::clone(client);
     let thread_id = thread_id.to_string();
     let prompt_for_spawn = prompt.clone();
-
     rt.spawn(async move {
         let mut guard = client.lock().await;
-        let result = guard.send_turn_streaming(&thread_id, &prompt_for_spawn, stream_tx).await;
+        let result = guard
+            .send_turn_streaming(&thread_id, &prompt_for_spawn, stream_tx)
+            .await;
         let _ = done_tx.send(result);
     });
 
@@ -876,7 +855,17 @@ fn start_turn(
 }
 
 fn main() {
-    let (url, trace, trace_file, cli_thread_id, force_new_thread) = parse_args();
+    let (url, trace, trace_file, cli_thread_id) = parse_args();
+    eprintln!("chat-cli start");
+    eprintln!("  url: {url}");
+    eprintln!("  trace: {trace}");
+    eprintln!(
+        "  thread-id: {}",
+        cli_thread_id
+            .as_deref()
+            .unwrap_or("<new thread>")
+    );
+
     let mut stdout = io::stdout();
     if let Err(err) = stdout.execute(EnterAlternateScreen) {
         eprintln!("failed to enter alternate screen: {err}");
@@ -908,23 +897,21 @@ fn main() {
         }
     };
 
-    let requested_thread = if force_new_thread {
-        None
-    } else {
-        cli_thread_id.or_else(load_last_thread_id)
-    };
+    let requested_thread = cli_thread_id;
 
     let (client, thread_id, reused_session) = match rt.block_on(async {
         let mut cli = CodexChatClient::connect(&url, trace, trace_file).await?;
         cli.initialize().await?;
         let mut reused_session = false;
-        let thread_id = if let Some(thread_id) = requested_thread {
+        let thread_id = if let Some(thread_id) = requested_thread.clone() {
             match cli.resume_thread(&thread_id).await {
                 Ok(id) => {
                     reused_session = true;
                     id
                 }
-                Err(_) => cli.start_thread().await?,
+                Err(err) => {
+                    return Err(format!("resume thread {thread_id} failed: {err}"));
+                }
             }
         } else {
             cli.start_thread().await?
@@ -933,7 +920,14 @@ fn main() {
     }) {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("connect failed: {err}");
+            if let Some(req) = requested_thread {
+                eprintln!("connect failed while resuming thread {req}: {err}");
+                eprintln!(
+                    "提示：该 thread 当前不可恢复或未加载，已保持失败信息返回。可尝试先不带 --thread-id 重新建新对话。"
+                );
+            } else {
+                eprintln!("connect failed: {err}");
+            }
             let _ = terminal::disable_raw_mode();
             let _ = stdout.execute(LeaveAlternateScreen);
             return;
@@ -942,12 +936,12 @@ fn main() {
     let client = Arc::new(TokioMutex::new(client));
 
     let mut state = AppState::default();
-    state.thread_id = Some(thread_id);
+    state.thread_id = Some(thread_id.clone());
     state.messages.push(Message {
         role: Role::System,
         text: format!(
-            "已连接 Codex，输入消息，回车发送。会话ID：{thread_id} ({})",
-            if reused_session { "恢复会话" } else { "新建会话" }
+            "已连接 Codex，输入消息，回车发送。thread：{thread_id} ({})",
+            if reused_session { "恢复 thread" } else { "新建 thread" }
         ),
     });
 
