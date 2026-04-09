@@ -16,7 +16,6 @@ use ratatui::text::Span;
 use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc as tokio_mpsc, Mutex as TokioMutex};
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy)]
 enum Role {
@@ -479,7 +478,7 @@ fn push_tool_completion(messages: &mut Vec<Message>, method: &str, command: &str
         if !output.trim().is_empty() {
             text.push('\n');
             text.push_str("```text\n");
-            text.push_str(output);
+            text.push_str(&output);
             text.push('\n');
             text.push_str("```");
         }
@@ -698,10 +697,8 @@ fn estimate_rendered_rows(lines: &[Line], width: usize) -> usize {
     let width = width.max(1);
     let mut total = 0usize;
     for line in lines {
-        let txt = line.to_string();
-        let chars = UnicodeWidthStr::width(txt.as_str());
-        let line_width = if chars == 0 { 1 } else { chars };
-        total += (line_width - 1) / width + 1;
+        let chars = line.to_string().chars().count();
+        total += if chars == 0 { 1 } else { (chars - 1) / width + 1 };
     }
     total
 }
