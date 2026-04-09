@@ -221,16 +221,45 @@ impl CodexChatClient {
     }
 
     pub async fn resume_thread(&mut self, thread_id: &str) -> Result<String, String> {
-        let _ = self
+        let response = self
             .request(
-                "thread/read",
+                "thread/resume",
                 json!({
                     "threadId": thread_id,
                 }),
             )
             .await?;
-        self.thread_id = Some(thread_id.to_string());
-        Ok(thread_id.to_string())
+        let resolved_thread_id =
+            extract_thread_id(&response).unwrap_or_else(|| thread_id.to_string());
+
+        if let Some(thread) = response.get("thread").and_then(Value::as_object) {
+            if let Some(returned_id) = thread.get("id").and_then(Value::as_str) {
+                if returned_id != thread_id {
+                    return Err(format!(
+                        "thread id mismatch: requested {thread_id}, got {returned_id}"
+                    ));
+                }
+            }
+        }
+
+        self.thread_id = Some(resolved_thread_id.clone());
+        Ok(resolved_thread_id)
+    }
+
+    async fn activate_thread(&mut self, thread_id: &str) -> Result<(), String> {
+        self.request(
+            "thread/resume",
+            json!({
+                "threadId": thread_id,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn looks_like_thread_state_error(message: &str) -> bool {
+        let msg = message.to_lowercase();
+        msg.contains("thread not loaded") || msg.contains("thread not found")
     }
 
     pub async fn send_turn_streaming(
@@ -239,16 +268,27 @@ impl CodexChatClient {
         input: &str,
         stream: mpsc::UnboundedSender<TurnStreamEvent>,
     ) -> Result<String, String> {
-        let params = json!({
-            "threadId": thread_id,
-            "input": [
-                {
-                    "type": "text",
-                    "text": input,
-                }
-            ]
-        });
-        let result = self.request("turn/start", params).await?;
+        let start_turn = |thread_id: &str, input: &str| -> Result<Value, String> {
+            Ok(json!({
+                "threadId": thread_id,
+                "input": [
+                    {
+                        "type": "text",
+                        "text": input,
+                    }
+                ]
+            }))
+        };
+
+        let result = match self.request("turn/start", start_turn(thread_id, input)?).await {
+            Ok(v) => v,
+            Err(err) if Self::looks_like_thread_state_error(&err) => {
+                self.activate_thread(thread_id).await?;
+                self.request("turn/start", start_turn(thread_id, input)?)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
         if self.trace {
             trace_log(&self.trace_writer, &format!("[turn/start raw] {}", pretty_json(&result)));
         }
