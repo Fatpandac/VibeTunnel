@@ -9,9 +9,11 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::ExecutableCommand;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout};
-use ratatui::prelude::{Color, Line, Terminal};
+use ratatui::prelude::{Color, Line, Modifier, Style, Terminal};
 use ratatui::prelude::{CrosstermBackend, Frame};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::text::Span;
+use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc as tokio_mpsc, Mutex as TokioMutex};
 
@@ -49,6 +51,7 @@ struct AppState {
     tool_runs: HashMap<String, ToolRun>,
     scroll: u16,
     auto_scroll: bool,
+    split_after_tool_completion: bool,
     next_tool_fallback_id: u64,
 }
 
@@ -69,6 +72,7 @@ impl Default for AppState {
             tool_runs: HashMap::new(),
             scroll: 0,
             auto_scroll: true,
+            split_after_tool_completion: false,
             next_tool_fallback_id: 0,
         }
     }
@@ -134,6 +138,302 @@ fn ensure_last_assistant(messages: &mut Vec<Message>) -> &mut Message {
     messages.last_mut().expect("assistant message exists")
 }
 
+fn markdown_to_lines(raw: &str, color: Color, first_prefix: &str, rest_prefix: &str) -> Vec<Line<'static>> {
+    let normalized = normalize_markdown_text(raw);
+
+    let base_style = Style::default().fg(color);
+    let mut style_stack: Vec<Style> = vec![base_style];
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut is_first_line = true;
+
+    let push_with_prefix = |lines: &mut Vec<Line<'static>>,
+                           current: &mut Vec<Span<'static>>,
+                           is_first_line: &mut bool,
+                           first_prefix: &str,
+                           rest_prefix: &str,
+                           base_style: &Style| {
+        let prefix = if *is_first_line { first_prefix } else { rest_prefix };
+        *is_first_line = false;
+        let mut spans = vec![Span::styled(prefix.to_string(), *base_style)];
+        spans.append(current);
+        lines.push(Line::from(spans));
+    };
+
+    let current_style = |stack: &Vec<Style>| -> Style {
+        *stack.last().unwrap_or(&base_style)
+    };
+
+    let mut open_tags: Vec<u8> = Vec::new();
+
+    for event in Parser::new_ext(&normalized, Options::all()) {
+        match event {
+            MdEvent::Start(tag) => match tag {
+                Tag::Heading {
+                    level: HeadingLevel::H1,
+                    ..
+                }
+                | Tag::Heading {
+                    level: HeadingLevel::H2,
+                    ..
+                }
+                | Tag::Heading {
+                    level: HeadingLevel::H3,
+                    ..
+                }
+                | Tag::Heading {
+                    level: HeadingLevel::H4,
+                    ..
+                }
+                | Tag::Heading {
+                    level: HeadingLevel::H5,
+                    ..
+                }
+                | Tag::Heading {
+                    level: HeadingLevel::H6,
+                    ..
+                } => {
+                    let cs = current_style(&style_stack).add_modifier(Modifier::BOLD);
+                    style_stack.push(cs);
+                    open_tags.push(1);
+                }
+                Tag::Paragraph => {
+                    open_tags.push(2);
+                    style_stack.push(current_style(&style_stack));
+                }
+                Tag::Emphasis => {
+                    let cs = current_style(&style_stack).add_modifier(Modifier::ITALIC);
+                    style_stack.push(cs);
+                    open_tags.push(3);
+                }
+                Tag::Strong => {
+                    let cs = current_style(&style_stack).add_modifier(Modifier::BOLD);
+                    style_stack.push(cs);
+                    open_tags.push(4);
+                }
+                Tag::Strikethrough => {
+                    let cs = current_style(&style_stack).add_modifier(Modifier::CROSSED_OUT);
+                    style_stack.push(cs);
+                    open_tags.push(5);
+                }
+                Tag::BlockQuote(_) => {
+                    current.push(Span::styled("┊ ".to_string(), current_style(&style_stack)));
+                    let cs = current_style(&style_stack).add_modifier(Modifier::DIM);
+                    style_stack.push(cs);
+                    open_tags.push(6);
+                }
+                Tag::CodeBlock(_) => {
+                    let cs = current_style(&style_stack).add_modifier(Modifier::DIM);
+                    style_stack.push(cs);
+                    current.push(Span::styled("".to_string(), cs));
+                    open_tags.push(7);
+                }
+                Tag::List(_) => {
+                    let cs = current_style(&style_stack);
+                    style_stack.push(cs);
+                    open_tags.push(8);
+                }
+                Tag::Item => {
+                    current.push(Span::styled("• ".to_string(), current_style(&style_stack)));
+                    open_tags.push(9);
+                }
+                Tag::Link { .. } => {
+                    let cs = current_style(&style_stack).add_modifier(Modifier::UNDERLINED);
+                    style_stack.push(cs);
+                    open_tags.push(10);
+                }
+                _ => {
+                    open_tags.push(0);
+                }
+            },
+            MdEvent::End(tag) => {
+                if style_stack.len() > 1 {
+                    style_stack.pop();
+                }
+                if !open_tags.is_empty() {
+                    open_tags.pop();
+                }
+
+                match tag {
+                    TagEnd::Item | TagEnd::List(_) | TagEnd::Paragraph => {
+                        push_with_prefix(
+                            &mut lines,
+                            &mut current,
+                            &mut is_first_line,
+                            &first_prefix,
+                            &rest_prefix,
+                            &base_style,
+                        );
+                        current.clear();
+                    }
+                    _ => {}
+                }
+            }
+            MdEvent::Text(text) => {
+                let style = current_style(&style_stack);
+                let mut is_first_text_line = true;
+                for line in text.split('\n') {
+                    if !is_first_text_line {
+                        push_with_prefix(
+                            &mut lines,
+                            &mut current,
+                            &mut is_first_line,
+                            &first_prefix,
+                            &rest_prefix,
+                            &base_style,
+                        );
+                        current.clear();
+                    }
+                    is_first_text_line = false;
+                    current.push(Span::styled(line.to_string(), style));
+                }
+            }
+            MdEvent::Code(code) => {
+                let cs = current_style(&style_stack).add_modifier(Modifier::DIM);
+                let mut is_first_code_line = true;
+                for line in code.split('\n') {
+                    if !is_first_code_line {
+                        push_with_prefix(
+                            &mut lines,
+                            &mut current,
+                            &mut is_first_line,
+                            &first_prefix,
+                            &rest_prefix,
+                            &base_style,
+                        );
+                        current.clear();
+                    }
+                    is_first_code_line = false;
+                    current.push(Span::styled(line.to_string(), cs));
+                }
+            }
+            MdEvent::SoftBreak | MdEvent::HardBreak => {
+                push_with_prefix(
+                    &mut lines,
+                    &mut current,
+                    &mut is_first_line,
+                    &first_prefix,
+                    &rest_prefix,
+                    &base_style,
+                );
+                current.clear();
+            }
+            MdEvent::Rule => {
+                current.push(Span::styled("—".repeat(3), current_style(&style_stack)));
+                push_with_prefix(
+                    &mut lines,
+                    &mut current,
+                    &mut is_first_line,
+                    &first_prefix,
+                    &rest_prefix,
+                    &base_style,
+                );
+                current.clear();
+            }
+            _ => {}
+        }
+    }
+
+    if !current.is_empty() || lines.is_empty() {
+        push_with_prefix(
+            &mut lines,
+            &mut current,
+            &mut is_first_line,
+            &first_prefix,
+            &rest_prefix,
+            &base_style,
+        );
+    }
+
+    lines
+}
+
+fn normalize_markdown_text(raw: &str) -> String {
+    let s = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\\r\\n", "\n")
+        .replace("\\n", "\n");
+
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut idx = 0usize;
+    let mut at_line_start = true;
+
+    while idx < chars.len() {
+        let c = chars[idx];
+        let prev_is_line_start = at_line_start;
+
+        if c == '\n' {
+            at_line_start = true;
+            out.push('\n');
+            idx += 1;
+            continue;
+        }
+
+        if c == '•' {
+            let needs_newline = !prev_is_line_start && !out.ends_with('\n');
+            if needs_newline {
+                out.push('\n');
+            }
+            out.push('•');
+            if idx + 1 < chars.len() && chars[idx + 1] == ' ' {
+                out.push(' ');
+                idx += 1;
+            } else {
+                out.push(' ');
+            }
+            at_line_start = false;
+            idx += 1;
+            continue;
+        }
+
+        if c == '-' && idx + 1 < chars.len() && chars[idx + 1] == ' ' {
+            if !prev_is_line_start && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('-');
+            out.push(' ');
+            at_line_start = false;
+            idx += 2;
+            continue;
+        }
+
+        if c == '*' && idx + 1 < chars.len() && chars[idx + 1] == ' ' {
+            if !prev_is_line_start && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('*');
+            out.push(' ');
+            at_line_start = false;
+            idx += 2;
+            continue;
+        }
+
+        if c.is_ascii_digit()
+            && idx + 2 < chars.len()
+            && chars[idx + 1] == '.'
+            && chars[idx + 2] == ' '
+            && !prev_is_line_start
+            && !out.ends_with('\n')
+        {
+            out.push('\n');
+            out.push(c);
+            out.push('.');
+            out.push(' ');
+            at_line_start = false;
+            idx += 3;
+            continue;
+        }
+
+        out.push(c);
+        idx += 1;
+        at_line_start = c == '\n';
+    }
+
+    out
+}
+
 fn show_tool_header(messages: &mut Vec<Message>, method: &str, command: &str) {
     messages.push(Message {
         role: Role::Assistant,
@@ -141,14 +441,19 @@ fn show_tool_header(messages: &mut Vec<Message>, method: &str, command: &str) {
     });
 }
 
-fn push_tool_completion(
-    messages: &mut Vec<Message>,
-    method: &str,
-    command: &str,
-) {
+fn push_tool_completion(messages: &mut Vec<Message>, method: &str, command: &str, output: Option<&str>) {
+    let mut text = format!("[{method}] 执行完成: {command}");
+    if let Some(output) = output {
+        let output = output.trim_end_matches('\n');
+        if !output.trim().is_empty() {
+            text.push('\n');
+            text.push_str(output);
+        }
+    }
+
     messages.push(Message {
         role: Role::Assistant,
-        text: format!("[{method}] 执行完成: {command}"),
+        text,
     });
 }
 
@@ -163,6 +468,13 @@ fn drain_turn_events(state: &mut AppState) {
                 Ok(ev) => match ev {
                     TurnStreamEvent::Started { turn_id } => state.turn_id = Some(turn_id),
                     TurnStreamEvent::Delta { text, .. } => {
+                        if state.split_after_tool_completion {
+                            state.messages.push(Message {
+                                role: Role::Assistant,
+                                text: String::new(),
+                            });
+                            state.split_after_tool_completion = false;
+                        }
                         let last = ensure_last_assistant(&mut state.messages);
                         let add = merge_stream_chunk(&last.text, &text);
                         if !add.is_empty() {
@@ -172,6 +484,13 @@ fn drain_turn_events(state: &mut AppState) {
                         had_event = true;
                     }
                     TurnStreamEvent::Completed { text, .. } => {
+                        if state.split_after_tool_completion {
+                            state.messages.push(Message {
+                                role: Role::Assistant,
+                                text: String::new(),
+                            });
+                            state.split_after_tool_completion = false;
+                        }
                         if !text.is_empty() {
                             let last = ensure_last_assistant(&mut state.messages);
                             let add = merge_stream_chunk(&last.text, &text);
@@ -185,7 +504,7 @@ fn drain_turn_events(state: &mut AppState) {
                     }
                     TurnStreamEvent::Tool {
                         method,
-                        text: _,
+                        text,
                         command,
                         item_id,
                         done: tool_done,
@@ -202,6 +521,14 @@ fn drain_turn_events(state: &mut AppState) {
                                 .clone()
                                 .unwrap_or_else(|| "unknown command".to_string());
                             if let Some(run) = state.tool_runs.remove(&key) {
+                                let output = {
+                                    let payload = text.trim();
+                                    if payload.is_empty() || payload == "命令执行完成" {
+                                        None
+                                    } else {
+                                        Some(payload)
+                                    }
+                                };
                                 let command = if run.command.is_empty() {
                                     fallback
                                 } else {
@@ -211,14 +538,25 @@ fn drain_turn_events(state: &mut AppState) {
                                     &mut state.messages,
                                     &method,
                                     &command,
+                                    output,
                                 );
                             } else {
+                                let output = {
+                                    let payload = text.trim();
+                                    if payload.is_empty() || payload == "命令执行完成" {
+                                        None
+                                    } else {
+                                        Some(payload)
+                                    }
+                                };
                                 push_tool_completion(
                                     &mut state.messages,
                                     &method,
                                     &fallback,
+                                    output,
                                 );
                             }
+                            state.split_after_tool_completion = true;
                             state.saw_tool_output = true;
                             had_event = true;
                             continue;
@@ -266,6 +604,13 @@ fn drain_turn_events(state: &mut AppState) {
     if let Some(done_rx) = state.done_rx.as_ref() {
         match done_rx.try_recv() {
             Ok(Ok(text)) => {
+                if state.split_after_tool_completion {
+                    state.messages.push(Message {
+                        role: Role::Assistant,
+                        text: String::new(),
+                    });
+                    state.split_after_tool_completion = false;
+                }
                 if text.is_empty() {
                     if !state.saw_assistant_text && !state.saw_tool_output {
                         state.messages.push(Message {
@@ -344,18 +689,10 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
             Role::Assistant => ("codex", Color::Green),
             Role::System => ("sys", Color::Yellow),
         };
-        let style = ratatui::style::Style::default().fg(color);
-        let raw = msg.text.as_str();
         let first_prefix = format!("{prefix}: ");
-        let indent = " ".repeat(first_prefix.len());
-        for (idx, part) in raw.split('\n').enumerate() {
-            let text = if idx == 0 {
-                format!("{first_prefix}{part}")
-            } else {
-                format!("{indent}{part}")
-            };
-            lines.push(Line::styled(text, style));
-        }
+        let rest_prefix = " ".repeat(first_prefix.len());
+        let parsed = markdown_to_lines(&msg.text, color, &first_prefix, &rest_prefix);
+        lines.extend(parsed);
     }
     if lines.is_empty() {
         lines.push(Line::from("还没有消息，输入后回车开始聊天"));
@@ -434,6 +771,7 @@ fn start_turn(
         role: Role::Assistant,
         text: String::new(),
     });
+    state.split_after_tool_completion = false;
     state.saw_assistant_text = false;
     state.saw_tool_output = false;
     state.loading_tick = 0;
