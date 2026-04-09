@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::io::{self, Write};
+use std::process::{Child, Command as StdCommand, Stdio};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,38 @@ use ratatui::text::Span;
 use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc as tokio_mpsc, Mutex as TokioMutex};
+
+#[derive(Debug, Clone, Copy)]
+enum Provider {
+    Codex,
+    Claude,
+}
+
+impl Provider {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+
+    fn backend_command(&self) -> Vec<String> {
+        match self {
+            Self::Codex => vec![
+                "codex".to_string(),
+                "app-server".to_string(),
+                "--listen".to_string(),
+                "stdio://".to_string(),
+            ],
+            Self::Claude => vec![
+                "claude".to_string(),
+                "app-server".to_string(),
+                "--listen".to_string(),
+                "stdio://".to_string(),
+            ],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Role {
@@ -56,6 +89,7 @@ struct AppState {
     auto_scroll: bool,
     split_after_tool_completion: bool,
     next_tool_fallback_id: u64,
+    provider: Provider,
 }
 
 impl Default for AppState {
@@ -77,15 +111,19 @@ impl Default for AppState {
             auto_scroll: true,
             split_after_tool_completion: false,
             next_tool_fallback_id: 0,
+            provider: Provider::Codex,
         }
     }
 }
 
-fn parse_args() -> (String, bool, Option<String>, Option<String>) {
+fn parse_args() -> (String, bool, Option<String>, Option<String>, Option<Provider>, bool, bool) {
     let mut url = "ws://127.0.0.1:9002".to_string();
     let mut trace = false;
     let mut trace_file = None;
     let mut thread_id = None;
+    let mut provider = None;
+    let mut provider_requested = false;
+    let mut explicit_url = false;
     let mut args = std::env::args().skip(1).peekable();
 
     while let Some(arg) = args.next() {
@@ -105,6 +143,27 @@ fn parse_args() -> (String, bool, Option<String>, Option<String>) {
             trace_file = Some(arg["--trace-file=".len()..].to_string());
             continue;
         }
+        if arg == "--provider" {
+            if let Some(next) = args.next() {
+                provider_requested = true;
+                provider = parse_provider(&next);
+                if provider.is_none() {
+                    eprintln!("unsupported provider: {next}，已回退为 codex");
+                    provider = Some(Provider::Codex);
+                }
+            }
+            continue;
+        }
+        if arg.starts_with("--provider=") {
+            let v = &arg["--provider=".len()..];
+            provider_requested = true;
+            provider = parse_provider(v);
+            if provider.is_none() {
+                eprintln!("unsupported provider: {v}，已回退为 codex");
+                provider = Some(Provider::Codex);
+            }
+            continue;
+        }
         if arg == "--thread-id" {
             if let Some(next) = args.next() {
                 thread_id = Some(next);
@@ -117,9 +176,54 @@ fn parse_args() -> (String, bool, Option<String>, Option<String>) {
         }
         if !arg.starts_with('-') {
             url = arg;
+            explicit_url = true;
         }
     }
-    (url, trace, trace_file, thread_id)
+    (
+        url,
+        trace,
+        trace_file,
+        thread_id,
+        provider,
+        provider_requested,
+        explicit_url,
+    )
+}
+
+fn parse_provider(raw: &str) -> Option<Provider> {
+    match raw.to_ascii_lowercase().as_str() {
+        "codex" => Some(Provider::Codex),
+        "claude" => Some(Provider::Claude),
+        _ => None,
+    }
+}
+
+fn resolve_server_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let bin_name = if cfg!(windows) {
+        "ws-codex-server.exe"
+    } else {
+        "ws-codex-server"
+    };
+    Some(dir.join(bin_name))
+}
+
+fn start_local_server(provider: Provider, trace: bool) -> Result<(String, Option<Child>), String> {
+    let server_bin = resolve_server_binary().unwrap_or_else(|| PathBuf::from("ws-codex-server"));
+    let mut cmd = StdCommand::new(server_bin);
+    cmd.arg("0.0.0.0:9002")
+        .arg("--")
+        .args(provider.backend_command());
+
+    if !trace {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn ws server: {e}"))?;
+    let url = "ws://127.0.0.1:9002".to_string();
+    Ok((url, Some(child)))
 }
 
 fn session_file_path() -> PathBuf {
@@ -781,6 +885,7 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
             .borders(Borders::ALL),
     );
 
+    let provider = state.provider.as_str();
     let thread_hint = state
         .thread_id
         .as_deref()
@@ -793,10 +898,10 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
             2 => "\\",
             _ => "|",
         };
-        format!("{thread_hint} | {spinner} 正在处理 Codex 响应...  Ctrl+C: 打断本轮 | Esc: 退出")
+        format!("{thread_hint} | provider={provider} | {spinner} 正在处理 {provider} 响应...  Ctrl+C: 打断本轮 | Esc: 退出")
     } else {
         format!(
-            "{thread_hint} | Enter: 发送 | Esc: 退出 | ↑/↓: 上下1行 | PgUp/PgDn: 上下10行 | Home/End: 到顶/到底"
+            "{thread_hint} | provider={provider} | Enter: 发送 | Esc: 退出 | ↑/↓: 上下1行 | PgUp/PgDn: 上下10行 | Home/End: 到顶/到底"
         )
     };
     let status = Paragraph::new(status_text).alignment(Alignment::Left).block(
@@ -855,10 +960,33 @@ fn start_turn(
 }
 
 fn main() {
-    let (url, trace, trace_file, cli_thread_id) = parse_args();
+    let (
+        url,
+        trace,
+        trace_file,
+        cli_thread_id,
+        provider,
+        provider_requested,
+        explicit_url,
+    ) = parse_args();
+    let provider = provider.unwrap_or(Provider::Codex);
+    let (url, server_child) = if explicit_url || !provider_requested {
+        (url, None)
+    } else {
+        match start_local_server(provider, trace) {
+            Ok((local_url, child)) => (local_url, child),
+            Err(err) => {
+                eprintln!("start local ws-codex-server failed: {err}");
+                return;
+            }
+        }
+    };
+    let mut server_child = server_child;
+
     eprintln!("chat-cli start");
     eprintln!("  url: {url}");
     eprintln!("  trace: {trace}");
+    eprintln!("  provider: {}", provider.as_str());
     eprintln!(
         "  thread-id: {}",
         cli_thread_id
@@ -936,11 +1064,13 @@ fn main() {
     let client = Arc::new(TokioMutex::new(client));
 
     let mut state = AppState::default();
+    state.provider = provider;
     state.thread_id = Some(thread_id.clone());
     state.messages.push(Message {
         role: Role::System,
         text: format!(
-            "已连接 Codex，输入消息，回车发送。thread：{thread_id} ({})",
+            "已连接 {}，输入消息，回车发送。thread：{thread_id} ({})",
+            provider.as_str(),
             if reused_session { "恢复 thread" } else { "新建 thread" }
         ),
     });
@@ -1062,6 +1192,10 @@ fn main() {
     }
     if let Some(thread_id) = state.thread_id.as_deref() {
         save_last_thread_id(thread_id);
+    }
+    if let Some(mut child) = server_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
     if let Err(err) = terminal.clear() {
         eprintln!("clear terminal failed: {err}");
