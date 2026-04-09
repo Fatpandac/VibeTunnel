@@ -220,6 +220,19 @@ impl CodexChatClient {
         self.start_thread().await
     }
 
+    pub async fn resume_thread(&mut self, thread_id: &str) -> Result<String, String> {
+        let _ = self
+            .request(
+                "thread/read",
+                json!({
+                    "threadId": thread_id,
+                }),
+            )
+            .await?;
+        self.thread_id = Some(thread_id.to_string());
+        Ok(thread_id.to_string())
+    }
+
     pub async fn send_turn_streaming(
         &mut self,
         thread_id: &str,

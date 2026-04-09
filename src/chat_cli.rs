@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::io::{self, Write};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
@@ -79,10 +81,12 @@ impl Default for AppState {
     }
 }
 
-fn parse_args() -> (String, bool, Option<String>) {
+fn parse_args() -> (String, bool, Option<String>, Option<String>, bool) {
     let mut url = "ws://127.0.0.1:9002".to_string();
     let mut trace = false;
     let mut trace_file = None;
+    let mut thread_id = None;
+    let mut force_new_thread = false;
     let mut args = std::env::args().skip(1).peekable();
 
     while let Some(arg) = args.next() {
@@ -102,11 +106,61 @@ fn parse_args() -> (String, bool, Option<String>) {
             trace_file = Some(arg["--trace-file=".len()..].to_string());
             continue;
         }
+        if arg == "--thread-id" || arg == "--session-id" {
+            if let Some(next) = args.next() {
+                thread_id = Some(next);
+            }
+            continue;
+        }
+        if arg.starts_with("--thread-id=") {
+            thread_id = Some(arg["--thread-id=".len()..].to_string());
+            continue;
+        }
+        if arg == "--resume-thread-id" {
+            if let Some(next) = args.next() {
+                thread_id = Some(next);
+            }
+            continue;
+        }
+        if arg == "--new-thread" || arg == "--new-session" {
+            force_new_thread = true;
+            continue;
+        }
         if !arg.starts_with('-') {
             url = arg;
         }
     }
-    (url, trace, trace_file)
+    (url, trace, trace_file, thread_id, force_new_thread)
+}
+
+fn session_file_path() -> PathBuf {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    Path::new(&home)
+        .join(".vibetunnel")
+        .join("chat_cli_session")
+}
+
+fn load_last_thread_id() -> Option<String> {
+    fs::read_to_string(session_file_path())
+        .ok()
+        .and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+}
+
+fn save_last_thread_id(thread_id: &str) {
+    let path = session_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, thread_id.as_bytes());
 }
 
 fn merge_stream_chunk(existing: &str, chunk: &str) -> String {
@@ -749,6 +803,11 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
             .borders(Borders::ALL),
     );
 
+    let session_hint = state
+        .thread_id
+        .as_deref()
+        .map_or_else(|| "session: <none>".to_string(), |id| format!("session: {id}"));
+
     let status_text = if state.waiting {
         let spinner = match state.loading_tick % 4 {
             0 => "/",
@@ -756,9 +815,11 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
             2 => "\\",
             _ => "|",
         };
-        format!("{} 正在处理 Codex 响应...  Ctrl+C: 打断本轮 | Esc: 退出", spinner)
+        format!("{session_hint} | {spinner} 正在处理 Codex 响应...  Ctrl+C: 打断本轮 | Esc: 退出")
     } else {
-        "Enter: 发送 | Esc: 退出 | ↑/↓: 上下1行 | PgUp/PgDn: 上下10行 | Home/End: 到顶/到底".to_string()
+        format!(
+            "{session_hint} | Enter: 发送 | Esc: 退出 | ↑/↓: 上下1行 | PgUp/PgDn: 上下10行 | Home/End: 到顶/到底"
+        )
     };
     let status = Paragraph::new(status_text).alignment(Alignment::Left).block(
         Block::default()
@@ -815,7 +876,7 @@ fn start_turn(
 }
 
 fn main() {
-    let (url, trace, trace_file) = parse_args();
+    let (url, trace, trace_file, cli_thread_id, force_new_thread) = parse_args();
     let mut stdout = io::stdout();
     if let Err(err) = stdout.execute(EnterAlternateScreen) {
         eprintln!("failed to enter alternate screen: {err}");
@@ -847,11 +908,28 @@ fn main() {
         }
     };
 
-    let (client, thread_id) = match rt.block_on(async {
+    let requested_thread = if force_new_thread {
+        None
+    } else {
+        cli_thread_id.or_else(load_last_thread_id)
+    };
+
+    let (client, thread_id, reused_session) = match rt.block_on(async {
         let mut cli = CodexChatClient::connect(&url, trace, trace_file).await?;
         cli.initialize().await?;
-        let thread_id = cli.ensure_thread().await?;
-        Ok::<(CodexChatClient, String), String>((cli, thread_id))
+        let mut reused_session = false;
+        let thread_id = if let Some(thread_id) = requested_thread {
+            match cli.resume_thread(&thread_id).await {
+                Ok(id) => {
+                    reused_session = true;
+                    id
+                }
+                Err(_) => cli.start_thread().await?,
+            }
+        } else {
+            cli.start_thread().await?
+        };
+        Ok::<(CodexChatClient, String, bool), String>((cli, thread_id, reused_session))
     }) {
         Ok(v) => v,
         Err(err) => {
@@ -867,7 +945,10 @@ fn main() {
     state.thread_id = Some(thread_id);
     state.messages.push(Message {
         role: Role::System,
-        text: "已连接 Codex，输入消息，回车发送".to_string(),
+        text: format!(
+            "已连接 Codex，输入消息，回车发送。会话ID：{thread_id} ({})",
+            if reused_session { "恢复会话" } else { "新建会话" }
+        ),
     });
 
     let mut exit = false;
@@ -984,6 +1065,9 @@ fn main() {
     }
     if let Err(err) = io::stdout().execute(LeaveAlternateScreen) {
         eprintln!("leave screen failed: {err}");
+    }
+    if let Some(thread_id) = state.thread_id.as_deref() {
+        save_last_thread_id(thread_id);
     }
     if let Err(err) = terminal.clear() {
         eprintln!("clear terminal failed: {err}");
