@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::io::{self, Write};
-use std::process::{Child, Command as StdCommand, Stdio};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,9 +50,9 @@ impl Provider {
             ],
             Self::Claude => vec![
                 "claude".to_string(),
+                "--verbose".to_string(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
-                "--".to_string(),
             ],
         }
     }
@@ -134,13 +133,12 @@ fn tool_event_signature(method: &str, key: &str, payload: &str) -> String {
     format!("{method}|{key}|{normalized}")
 }
 
-fn parse_args() -> (String, bool, Option<String>, Option<String>, Option<Provider>, bool, bool) {
+fn parse_args() -> (String, bool, Option<String>, Option<String>, Option<Provider>, bool) {
     let mut url = "ws://127.0.0.1:9002".to_string();
     let mut trace = false;
     let mut trace_file = None;
     let mut thread_id = None;
     let mut provider = None;
-    let mut provider_requested = false;
     let mut explicit_url = false;
     let mut args = std::env::args().skip(1).peekable();
 
@@ -163,7 +161,6 @@ fn parse_args() -> (String, bool, Option<String>, Option<String>, Option<Provide
         }
         if arg == "--provider" {
             if let Some(next) = args.next() {
-                provider_requested = true;
                 provider = parse_provider(&next);
                 if provider.is_none() {
                     eprintln!("unsupported provider: {next}，已回退为 codex");
@@ -174,7 +171,6 @@ fn parse_args() -> (String, bool, Option<String>, Option<String>, Option<Provide
         }
         if arg.starts_with("--provider=") {
             let v = &arg["--provider=".len()..];
-            provider_requested = true;
             provider = parse_provider(v);
             if provider.is_none() {
                 eprintln!("unsupported provider: {v}，已回退为 codex");
@@ -203,7 +199,6 @@ fn parse_args() -> (String, bool, Option<String>, Option<String>, Option<Provide
         trace_file,
         thread_id,
         provider,
-        provider_requested,
         explicit_url,
     )
 }
@@ -214,45 +209,6 @@ fn parse_provider(raw: &str) -> Option<Provider> {
         "claude" => Some(Provider::Claude),
         _ => None,
     }
-}
-
-fn resolve_server_binary(provider: Provider) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let bin_name = if cfg!(windows) {
-        match provider {
-            Provider::Codex => "ws-codex-server.exe",
-            Provider::Claude => "ws-claude-server.exe",
-        }
-    } else {
-        match provider {
-            Provider::Codex => "ws-codex-server",
-            Provider::Claude => "ws-claude-server",
-        }
-    };
-    Some(dir.join(bin_name))
-}
-
-fn start_local_server(provider: Provider, trace: bool) -> Result<(String, Option<Child>), String> {
-    let server_bin = resolve_server_binary(provider)
-        .unwrap_or_else(|| if provider == Provider::Codex {
-            PathBuf::from("ws-codex-server")
-        } else {
-            PathBuf::from("ws-claude-server")
-        });
-    let mut cmd = StdCommand::new(server_bin);
-    cmd.arg("0.0.0.0:9002")
-        .arg("--")
-        .args(provider.backend_command());
-
-    if !trace {
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn ws server: {e}"))?;
-    let url = "ws://127.0.0.1:9002".to_string();
-    Ok((url, Some(child)))
 }
 
 fn session_file_path() -> PathBuf {
@@ -1257,7 +1213,6 @@ fn main() {
         trace_file,
         cli_thread_id,
         provider,
-        provider_requested,
         explicit_url,
     ) = parse_args();
     let provider = provider.unwrap_or(Provider::Codex);
@@ -1266,18 +1221,8 @@ fn main() {
         return;
     }
 
-    let (url, server_child) = if explicit_url || !provider_requested {
-        (url, None)
-    } else {
-        match start_local_server(provider, trace) {
-            Ok((local_url, child)) => (local_url, child),
-            Err(err) => {
-                eprintln!("start local ws-server failed: {err}");
-                return;
-            }
-        }
-    };
-    let mut server_child = server_child;
+    let _ = explicit_url;
+    let url = url;
 
     eprintln!("chat-cli start");
     eprintln!("  url: {url}");
@@ -1325,6 +1270,8 @@ fn main() {
 
     let (client, thread_id, reused_session) = match rt.block_on(async {
         let mut cli = ChatClient::connect(&url, trace, trace_file).await?;
+        let backend_command = provider.backend_command();
+        cli.bootstrap_backend(provider.as_str(), backend_command).await?;
         cli.initialize().await?;
         let mut reused_session = false;
         let thread_id = if let Some(thread_id) = requested_thread.clone() {
@@ -1486,10 +1433,6 @@ fn main() {
     }
     if let Some(thread_id) = state.thread_id.as_deref() {
         save_last_thread_id(thread_id);
-    }
-    if let Some(mut child) = server_child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
     }
     if let Err(err) = terminal.clear() {
         eprintln!("clear terminal failed: {err}");

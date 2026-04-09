@@ -14,11 +14,11 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use codex_stdio_domain_demo::{err_response, RpcId, RpcRequest, RpcResponse};
+use crate::ws_server;
 
-mod ws_server;
-
-struct ClaudeBackend {
+pub struct ClaudeBackend {
     event_tx: mpsc::UnboundedSender<Value>,
+    backend_command: Vec<String>,
     threads: tokio::sync::Mutex<HashMap<String, ClaudeThread>>,
     thread_counter: AtomicU64,
     turn_counter: AtomicU64,
@@ -45,12 +45,17 @@ struct ClaudeThread {
 }
 
 impl ClaudeBackend {
-    fn new(event_tx: mpsc::UnboundedSender<Value>) -> Self {
+    pub fn new(event_tx: mpsc::UnboundedSender<Value>, backend_command: Vec<String>) -> Self {
         let thread_store_path = thread_store_path();
         let threads = load_threads_from_disk(&thread_store_path);
 
         Self {
             event_tx,
+            backend_command: if backend_command.is_empty() {
+                default_claude_backend_command()
+            } else {
+                backend_command
+            },
             threads: tokio::sync::Mutex::new(threads),
             thread_counter: AtomicU64::new(0),
             turn_counter: AtomicU64::new(0),
@@ -256,6 +261,7 @@ impl ClaudeBackend {
             &thread_id,
             &turn_id,
             &item_id,
+            &self.backend_command,
             &self.event_tx,
         )
         .await
@@ -1056,10 +1062,11 @@ async fn run_claude_turn(
     thread_id: &str,
     turn_id: &str,
     item_id: &str,
+    backend_command: &[String],
     event_tx: &mpsc::UnboundedSender<Value>,
 ) -> Result<String, String> {
     let prompt = build_turn_prompt(history, prompt);
-    let mut child = build_claude_command(&prompt)
+    let mut child = build_claude_command(&prompt, backend_command)
         .map_err(|err| format!("failed to spawn claude: {err}"))?;
     let mut child = child.spawn().map_err(|err| format!("failed to spawn claude: {err}"))?;
     let stdout = child
@@ -1152,15 +1159,29 @@ async fn run_claude_turn(
     Ok(accumulated)
 }
 
-fn build_claude_command(prompt: &str) -> Result<tokio::process::Command, String> {
-    let mut cmd = Command::new("claude");
-    cmd.args([
-        "--verbose",
-        "--output-format",
-        "stream-json",
-        "-p",
-        prompt,
-    ]);
+fn default_claude_backend_command() -> Vec<String> {
+    vec![
+        "claude".to_string(),
+        "--verbose".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+    ]
+}
+
+fn build_claude_command(
+    prompt: &str,
+    backend_command: &[String],
+) -> Result<tokio::process::Command, String> {
+    let cmd = if backend_command.is_empty() {
+        default_claude_backend_command()
+    } else {
+        backend_command.to_vec()
+    };
+    let mut iter = cmd.into_iter();
+    let executable = iter.next().unwrap_or_else(|| "claude".to_string());
+    let mut cmd = Command::new(executable);
+    cmd.args(iter);
+    cmd.arg("-p").arg(prompt);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     Ok(cmd)
@@ -1511,27 +1532,11 @@ fn contains_cjk(text: &str) -> bool {
     })
 }
 
-#[tokio::main]
-async fn main() {
-    let listen_addr = parse_args();
-
-    if let Err(err) = ws_server::run_ws_server(
+pub async fn run_server(listen_addr: String) -> Result<(), String> {
+    ws_server::run_ws_server(
         listen_addr,
-        "ws-claude-server".to_string(),
-        |event_tx| Ok(ClaudeBackend::new(event_tx)),
+        "vts".to_string(),
+        |event_tx| Ok(ClaudeBackend::new(event_tx, default_claude_backend_command())),
     )
     .await
-    {
-        eprintln!("server failed: {err}");
-        std::process::exit(1);
-    }
-}
-
-fn parse_args() -> String {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 {
-        args[1].clone()
-    } else {
-        "127.0.0.1:9002".to_string()
-    }
 }

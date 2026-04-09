@@ -14,13 +14,9 @@ ratatui = "0.26"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["simd"] }
 
 [[bin]]
-name = "ws-codex-server"
-path = "src/ws_codex_server.rs"
+name = "vts"
+path = "src/vts.rs"
 
 [[bin]]
 name = "chat-cli"
 path = "src/chat_cli.rs"
-
-[[bin]]
-name = "ws-claude-server"
-path = "src/ws_claude_server.rs"

@@ -7,10 +7,9 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::{timeout, Duration};
 
 use codex_stdio_domain_demo::{err_response, RpcError, RpcId, RpcRequest, RpcResponse};
+use crate::ws_server;
 
-mod ws_server;
-
-struct CodexBackend {
+pub struct CodexBackend {
     _child: Child,
     stdin: Mutex<ChildStdin>,
     pending: Arc<HashMapLike>,
@@ -20,7 +19,7 @@ struct CodexBackend {
 type HashMapLike = tokio::sync::Mutex<HashMap<String, oneshot::Sender<RpcResponse>>>;
 
 impl CodexBackend {
-    fn spawn(cmd: &[String], event_tx: mpsc::UnboundedSender<Value>) -> Result<Self, String> {
+    pub fn spawn(cmd: &[String], event_tx: mpsc::UnboundedSender<Value>) -> Result<Self, String> {
         if cmd.is_empty() {
             return Err("No codex backend command provided".to_string());
         }
@@ -207,47 +206,14 @@ fn parse_rpc_response(value: Value) -> Result<RpcResponse, String> {
     })
 }
 
-#[tokio::main]
-async fn main() {
-    let (listen_addr, backend_cmd) = parse_args();
-
-    if let Err(err) = ws_server::run_ws_server(
+pub async fn run_server(
+    listen_addr: String,
+    backend_cmd: Vec<String>,
+) -> Result<(), String> {
+    ws_server::run_ws_server(
         listen_addr,
-        "ws-codex-server".to_string(),
+        "vts".to_string(),
         move |event_tx| CodexBackend::spawn(&backend_cmd, event_tx),
     )
     .await
-    {
-        eprintln!("server failed: {err}");
-        std::process::exit(1);
-    }
-}
-
-fn parse_args() -> (String, Vec<String>) {
-    let args: Vec<String> = std::env::args().collect();
-    let mut listen = "127.0.0.1:9002".to_string();
-    let mut backend: Vec<String> = vec![
-        "codex".to_string(),
-        "app-server".to_string(),
-        "--listen".to_string(),
-        "stdio://".to_string(),
-    ];
-
-    if args.len() > 1 {
-        listen = args[1].clone();
-    }
-
-    if let Some(pos) = args.iter().position(|arg| arg == "--") {
-        let cmd_slice = &args[pos + 1..];
-        if !cmd_slice.is_empty() {
-            backend = cmd_slice.to_vec();
-        }
-        if pos == 1 {
-            listen = "127.0.0.1:9002".to_string();
-        }
-    }
-
-    println!("backend command: {}", backend.join(" "));
-
-    (listen, backend)
 }

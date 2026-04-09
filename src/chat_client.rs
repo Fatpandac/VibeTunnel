@@ -246,6 +246,23 @@ impl ChatClient {
         Ok(resolved_thread_id)
     }
 
+    pub async fn bootstrap_backend(
+        &mut self,
+        provider: &str,
+        backend_command: Vec<String>,
+    ) -> Result<(), String> {
+        let params = if backend_command.is_empty() {
+            serde_json::json!({ "provider": provider })
+        } else {
+            serde_json::json!({
+                "provider": provider,
+                "backendCommand": backend_command,
+            })
+        };
+        self.request("vts/bootstrap", params).await?;
+        Ok(())
+    }
+
     async fn activate_thread(&mut self, thread_id: &str) -> Result<(), String> {
         self.request(
             "thread/resume",
@@ -304,7 +321,6 @@ impl ChatClient {
             .filter(|txt| !is_echo_of_input(txt, input))
             .unwrap_or_default();
         let mut accumulated = String::new();
-        let mut has_streamed = false;
 
         let timer = sleep(Duration::from_secs(1200));
         tokio::pin!(timer);
@@ -377,12 +393,11 @@ impl ChatClient {
                         continue;
                     }
 
-                    if let Some((chunk, done)) = extract_turn_event_text(&event, &turn_id) {
+                    if let Some((chunk, done)) = extract_turn_event_text(&event, &turn_id, thread_id) {
                         let chunk = strip_input_echo_prefix(&chunk, input);
                         let append = merge_stream_chunk(&accumulated, &chunk);
                         if !append.is_empty() {
                             accumulated.push_str(&append);
-                            has_streamed = true;
                             let _ = stream.send(TurnStreamEvent::Delta {
                                 turn_id: turn_id.clone(),
                                 text: append,
@@ -390,11 +405,13 @@ impl ChatClient {
                         }
 
                         if done {
-                            if !has_streamed {
-                                let replay = if !accumulated.is_empty() {
-                                    accumulated.clone()
-                                } else if !fallback.is_empty() {
+                            if accumulated.is_empty() {
+                                let replay = if !fallback.is_empty() {
                                     fallback.clone()
+                                } else if let Some(snapshot) =
+                                    self.fetch_turn_snapshot_text(thread_id, &turn_id).await
+                                {
+                                    snapshot
                                 } else {
                                     chunk.clone()
                                 };
@@ -407,7 +424,12 @@ impl ChatClient {
                                             text: piece,
                                         });
                                     }
-                                    has_streamed = true;
+                                } else {
+                                    if matches!(method, "turn/completed" | "turn/failed" | "turn/terminated" | "turn/interrupted" | "turn/finished")
+                                        && chunk.is_empty()
+                                    {
+                                        continue;
+                                    }
                                 }
                             }
                             let _ = stream.send(TurnStreamEvent::Completed {
@@ -420,6 +442,23 @@ impl ChatClient {
                 }
             }
         }
+    }
+
+    async fn fetch_turn_snapshot_text(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<String> {
+        let response = self
+            .request("thread/read", serde_json::json!({ "threadId": thread_id }))
+            .await
+            .ok()?;
+        response
+            .get("thread")
+            .or_else(|| response.get("result"))
+            .and_then(|thread| {
+                extract_turn_text_by_id(thread, turn_id)
+            })
     }
 
     pub async fn interrupt_turn(&mut self, thread_id: &str, turn_id: &str) -> Result<(), String> {
@@ -561,7 +600,11 @@ fn parse_ws_response(value: Value) -> Result<RpcResponse, String> {
     })
 }
 
-fn extract_turn_event_text(event: &ServerEvent, turn_id: &str) -> Option<(String, bool)> {
+fn extract_turn_event_text(
+    event: &ServerEvent,
+    turn_id: &str,
+    thread_id: &str,
+) -> Option<(String, bool)> {
     let method = match event {
         ServerEvent::Notification { method, .. } => method.as_str(),
         ServerEvent::Request { method, .. } => method.as_str(),
@@ -571,17 +614,41 @@ fn extract_turn_event_text(event: &ServerEvent, turn_id: &str) -> Option<(String
         ServerEvent::Notification { params, .. } | ServerEvent::Request { params, .. } => params,
     };
 
-    let turn = find_turn_in_event(params, turn_id)?;
-    let status = extract_turn_status(turn)
+    let same_scope = event_matches_scope(params, turn_id, thread_id);
+    let same_turn = event_targets_turn(params, turn_id);
+    let turn = find_turn_in_event(params, turn_id).or_else(|| {
+        if same_scope { Some(params) } else { None }
+    });
+
+    if !same_scope && !matches!(method, "item/agentMessage/delta" | "item/completed") {
+        return None;
+    }
+    if !same_turn && matches!(method, "item/agentMessage/delta" | "item/completed" | "turn/completed" | "turn/failed" | "turn/terminated" | "turn/finished" | "turn/interrupted") {
+        return None;
+    }
+
+    let status = turn
+        .and_then(|turn| extract_turn_status(turn))
         .or_else(|| extract_turn_status(params))
         .unwrap_or_else(|| "inProgress".to_string())
         .to_lowercase();
-    let mut text = extract_assistant_text(turn).unwrap_or_else(String::new);
+    let mut text = turn
+        .and_then(extract_assistant_text)
+        .unwrap_or_else(String::new);
     if text.is_empty() {
         text = extract_assistant_text(params).unwrap_or_else(String::new);
     }
 
     if method == "item/agentMessage/delta" {
+        if let Some(item) = params.get("item") {
+            let is_agent = item
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|ty| ty == "agentMessage");
+            if !is_agent {
+                return None;
+            }
+        }
         if let Some(delta) = params.get("delta").and_then(Value::as_str) {
             return Some((delta.to_string(), false));
         }
@@ -614,10 +681,8 @@ fn extract_turn_event_text(event: &ServerEvent, turn_id: &str) -> Option<(String
                 if !item_text.is_empty() {
                     return Some((item_text, true));
                 }
+                return None;
             }
-        }
-        if !text.is_empty() {
-            return Some((text, true));
         }
         return None;
     }
@@ -654,6 +719,80 @@ fn method_of_event(event: &ServerEvent) -> &str {
         ServerEvent::Notification { method, .. } => method.as_str(),
         ServerEvent::Request { method, .. } => method.as_str(),
     }
+}
+
+fn event_matches_scope(params: &Value, expected_turn_id: &str, expected_thread_id: &str) -> bool {
+    let has_turn_id = params
+        .get("turnId")
+        .and_then(Value::as_str)
+        .is_some_and(|turn_id| turn_id == expected_turn_id);
+    if has_turn_id {
+        return true;
+    }
+
+    let has_thread_id = params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .is_some_and(|thread_id| thread_id == expected_thread_id);
+    if has_thread_id {
+        return true;
+    }
+
+    if let Some(turn) = params.get("turn") {
+        if is_turn_id_match(turn, expected_turn_id) {
+            return true;
+        }
+        if let Some(thread_id) = turn.get("threadId").and_then(Value::as_str) {
+            return thread_id == expected_thread_id;
+        }
+    }
+
+    if let Some(item) = params.get("item") {
+        if let Some(turn_id) = item.get("turnId").and_then(Value::as_str) {
+            if turn_id == expected_turn_id {
+                return true;
+            }
+        }
+        if let Some(thread_id) = item.get("threadId").and_then(Value::as_str) {
+            if thread_id == expected_thread_id {
+                return true;
+            }
+        }
+        if let Some(turn) = item.get("turn") {
+            if is_turn_id_match(turn, expected_turn_id) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn event_targets_turn(params: &Value, expected_turn_id: &str) -> bool {
+    let turn_id = params.get("turnId").and_then(Value::as_str);
+    if turn_id.is_some_and(|turn_id| turn_id == expected_turn_id) {
+        return true;
+    }
+
+    if let Some(turn) = params.get("turn") {
+        if is_turn_id_match(turn, expected_turn_id) {
+            return true;
+        }
+    }
+
+    if let Some(item) = params.get("item") {
+        let item_turn_id = item.get("turnId").and_then(Value::as_str);
+        if item_turn_id.is_some_and(|turn_id| turn_id == expected_turn_id) {
+            return true;
+        }
+        if let Some(turn) = item.get("turn") {
+            if is_turn_id_match(turn, expected_turn_id) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 struct ToolEvent {
@@ -1177,6 +1316,56 @@ fn looks_like_tool_payload(params: &Value) -> bool {
 
 fn extract_turn_status(value: &Value) -> Option<String> {
     value.get("status").and_then(Value::as_str).map(str::to_string)
+}
+
+fn extract_turn_text_by_id(thread: &Value, turn_id: &str) -> Option<String> {
+    let turns = thread.get("turns")?.as_array()?;
+    for turn in turns {
+        if is_turn_id_match(turn, turn_id) {
+            let text = extract_turn_payload_text(turn)?;
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn extract_turn_payload_text(turn: &Value) -> Option<String> {
+    let mut chunks = Vec::new();
+
+    if let Some(items) = turn.get("items").and_then(Value::as_array) {
+        for item in items {
+            let item_type = item.get("type").and_then(Value::as_str);
+            if item_type == Some("agentMessage") {
+                collect_text_field(item, "output_text", &mut chunks);
+                collect_text_field(item, "text", &mut chunks);
+                collect_text_field(item, "summary_text", &mut chunks);
+            }
+        }
+        if !chunks.is_empty() {
+            return Some(chunks.join("\n"));
+        }
+    }
+
+    if let Some(content_text) = turn.get("content").and_then(Value::as_array) {
+        let mut chunks = Vec::new();
+        for item in content_text {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                if !text.trim().is_empty() {
+                    chunks.push(text.to_string());
+                }
+            }
+        }
+        if !chunks.is_empty() {
+            return Some(chunks.join("\n"));
+        }
+    }
+
+    turn
+        .get("fragments")
+        .and_then(Value::as_array)
+        .and_then(|fragments| first_text_fragment(fragments.as_slice()))
 }
 
 fn find_turn_in_event<'a>(params: &'a Value, expected_turn_id: &str) -> Option<&'a Value> {
