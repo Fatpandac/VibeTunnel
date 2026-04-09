@@ -6,7 +6,9 @@ use tokio::sync::Mutex;
 
 pub mod chat_client;
 
-pub use chat_client::ChatClient;
+pub use chat_client::{
+    ChatClient, ChatSession, ChatSessionInit, Provider, TurnStreamEvent, TurnStreamSender,
+};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(untagged)]

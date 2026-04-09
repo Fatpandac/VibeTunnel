@@ -1,10 +1,11 @@
 # VibeTunnel Chat CLI
 
-This project currently focuses on a Rust ChatTUI for Codex over WebSocket.
+This project focuses on a Rust Chat TUI that talks to a WebSocket chat gateway (`vts`),
+and exposes a reusable chat capability layer in `crates/chat-core`.
 
 ## Available binaries
-- `ws-codex-server` (`src/ws_codex_server.rs`)
 - `chat-cli` (`src/chat_cli.rs`)
+- `vts` (`src/vts.rs`)
 
 ## Quick start
 
@@ -13,9 +14,9 @@ This project currently focuses on a Rust ChatTUI for Codex over WebSocket.
 cargo build
 ```
 
-2. Start Codex WebSocket gateway:
+2. Start WebSocket gateway (vts):
 ```bash
-cargo run --bin ws-codex-server -- 0.0.0.0:9002 -- codex app-server --listen stdio://
+cargo run --bin vts -- 127.0.0.1:9002
 ```
 
 3. Start TUI client:
@@ -25,19 +26,28 @@ cargo run --bin chat-cli -- ws://127.0.0.1:9002
 
 You can optionally pass:
 - `--thread-id <id>` to restore a specific thread by id.
-- `--provider <codex|claude>` to mark the target provider.
-- `claude` is currently not implemented yet and will show a clear unsupported message.
+- `--provider <codex|claude>` to mark the target provider (vts will bootstrap that backend).
 - `--trace` to write websocket trace logs to `chat-cli-trace.log`.
 - `--trace-file <path>` to specify a custom trace file path.
 
 Note:
-- If `--provider` is set and no websocket URL is provided, `chat-cli` will auto-start local `ws-codex-server` on `ws://127.0.0.1:9002` with the selected provider.
-- If an explicit websocket URL is provided, `--provider` is only used for UI labels.
+- `--provider` is used by `chat-cli` to tell `vts` which backend to bootstrap.
 
-The TUI flow is:
-- `initialize`
-- `thread/resume` (if `--thread-id` passed) or `thread/start`
-- `turn/start` + streamed event handling
+## chat-core for web/WASM
+
+- `crates/chat-core` holds protocol + transport + session orchestration.
+- Native build uses default features.
+- Browser/WASM build uses:
+  - `chat-core` with `default-features = false`
+  - `features = ["wasm"]`
+
+Example:
+```toml
+[dependencies]
+chat-core = { path = "crates/chat-core", default-features = false, features = ["wasm"] }
+```
+
+`ChatSession` and `ChatSessionInit` are the stable entry points for both native and wasm targets.
 
 ## Notes
-- This repository removed old standalone stdio/ws domain demo bins and keeps only the chat path needed for `chat-cli`.
+- `chat_client.rs` is now a thin re-export adapter for `chat-core`, and `chat_cli.rs` only owns the TUI layer.

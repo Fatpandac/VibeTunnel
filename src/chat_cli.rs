@@ -6,7 +6,9 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use codex_stdio_domain_demo::chat_client::{ChatClient, TurnStreamEvent};
+use codex_stdio_domain_demo::chat_client::{
+    ChatSession, ChatSessionInit, Provider, TurnStreamEvent,
+};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::ExecutableCommand;
@@ -18,49 +20,6 @@ use ratatui::text::Span;
 use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc as tokio_mpsc, Mutex as TokioMutex};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Provider {
-    Codex,
-    Claude,
-}
-
-impl Provider {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-        }
-    }
-
-    fn display_name(&self) -> &'static str {
-        match self {
-            Self::Codex => "Codex",
-            Self::Claude => "Claude Code",
-        }
-    }
-
-    fn backend_command(&self) -> Vec<String> {
-        match self {
-            Self::Codex => vec![
-                "codex".to_string(),
-                "app-server".to_string(),
-                "--listen".to_string(),
-                "stdio://".to_string(),
-            ],
-            Self::Claude => vec![
-                "claude".to_string(),
-                "--verbose".to_string(),
-                "--output-format".to_string(),
-                "stream-json".to_string(),
-            ],
-        }
-    }
-
-    fn supported(&self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 enum Role {
@@ -161,7 +120,7 @@ fn parse_args() -> (String, bool, Option<String>, Option<String>, Option<Provide
         }
         if arg == "--provider" {
             if let Some(next) = args.next() {
-                provider = parse_provider(&next);
+                provider = Provider::parse(&next);
                 if provider.is_none() {
                     eprintln!("unsupported provider: {next}，已回退为 codex");
                     provider = Some(Provider::Codex);
@@ -171,7 +130,7 @@ fn parse_args() -> (String, bool, Option<String>, Option<String>, Option<Provide
         }
         if arg.starts_with("--provider=") {
             let v = &arg["--provider=".len()..];
-            provider = parse_provider(v);
+            provider = Provider::parse(v);
             if provider.is_none() {
                 eprintln!("unsupported provider: {v}，已回退为 codex");
                 provider = Some(Provider::Codex);
@@ -201,14 +160,6 @@ fn parse_args() -> (String, bool, Option<String>, Option<String>, Option<Provide
         provider,
         explicit_url,
     )
-}
-
-fn parse_provider(raw: &str) -> Option<Provider> {
-    match raw.to_ascii_lowercase().as_str() {
-        "codex" => Some(Provider::Codex),
-        "claude" => Some(Provider::Claude),
-        _ => None,
-    }
 }
 
 fn session_file_path() -> PathBuf {
@@ -1168,8 +1119,7 @@ fn ui_draw(f: &mut Frame, state: &mut AppState) {
 
 fn start_turn(
     rt: &Runtime,
-    client: &Arc<TokioMutex<ChatClient>>,
-    thread_id: &str,
+    session: &Arc<TokioMutex<ChatSession>>,
     prompt: String,
     state: &mut AppState,
 ) {
@@ -1179,14 +1129,11 @@ fn start_turn(
 
     let (stream_tx, stream_rx) = tokio_mpsc::unbounded_channel::<TurnStreamEvent>();
     let (done_tx, done_rx) = std_mpsc::channel::<Result<String, String>>();
-    let client = Arc::clone(client);
-    let thread_id = thread_id.to_string();
+    let session = Arc::clone(session);
     let prompt_for_spawn = prompt.clone();
     rt.spawn(async move {
-        let mut guard = client.lock().await;
-        let result = guard
-            .send_turn_streaming(&thread_id, &prompt_for_spawn, stream_tx)
-            .await;
+        let mut guard = session.lock().await;
+        let result = guard.send_turn_streaming(&prompt_for_spawn, stream_tx).await;
         let _ = done_tx.send(result);
     });
 
@@ -1216,7 +1163,7 @@ fn main() {
         explicit_url,
     ) = parse_args();
     let provider = provider.unwrap_or(Provider::Codex);
-    if !provider.supported() {
+    if !provider.supports() {
         eprintln!("provider '{}' is currently not supported yet.", provider.as_str());
         return;
     }
@@ -1269,25 +1216,17 @@ fn main() {
     let requested_thread = cli_thread_id;
 
     let (client, thread_id, reused_session) = match rt.block_on(async {
-        let mut cli = ChatClient::connect(&url, trace, trace_file).await?;
-        let backend_command = provider.backend_command();
-        cli.bootstrap_backend(provider.as_str(), backend_command).await?;
-        cli.initialize().await?;
-        let mut reused_session = false;
-        let thread_id = if let Some(thread_id) = requested_thread.clone() {
-            match cli.resume_thread(&thread_id).await {
-                Ok(id) => {
-                    reused_session = true;
-                    id
-                }
-                Err(err) => {
-                    return Err(format!("resume thread {thread_id} failed: {err}"));
-                }
-            }
-        } else {
-            cli.start_thread().await?
-        };
-        Ok::<(ChatClient, String, bool), String>((cli, thread_id, reused_session))
+        let session = ChatSession::connect(ChatSessionInit {
+            url,
+            trace,
+            trace_file,
+            provider,
+            thread_id: requested_thread.clone(),
+        })
+        .await?;
+        let thread_id = session.thread_id().to_string();
+        let reused_session = session.was_restored();
+        Ok::<(ChatSession, String, bool), String>((session, thread_id, reused_session))
     }) {
         Ok(v) => v,
         Err(err) => {
@@ -1360,8 +1299,8 @@ fn main() {
                         continue;
                     }
                     state.input.clear();
-                    if let Some(thread_id) = state.thread_id.clone() {
-                        start_turn(&rt, &client, &thread_id, prompt, &mut state);
+                    if state.thread_id.is_some() {
+                        start_turn(&rt, &client, prompt, &mut state);
                     } else {
                         state.messages.push(Message {
                             role: Role::System,
@@ -1378,12 +1317,11 @@ fn main() {
                     ..
                 } if modifiers.contains(KeyModifiers::CONTROL) => {
                     if state.waiting && state.thread_id.is_some() && state.turn_id.is_some() {
-                        let thread_id = state.thread_id.clone().unwrap_or_default();
                         let turn_id = state.turn_id.clone().unwrap_or_default();
                         let client = Arc::clone(&client);
                         rt.spawn(async move {
                             let mut guard = client.lock().await;
-                            let _ = guard.interrupt_turn(&thread_id, &turn_id).await;
+                            let _ = guard.interrupt_turn(&turn_id).await;
                         });
                         state.status = "sent turn/interrupt".to_string();
                     }
