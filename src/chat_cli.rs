@@ -16,6 +16,7 @@ use ratatui::text::Span;
 use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc as tokio_mpsc, Mutex as TokioMutex};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy)]
 enum Role {
@@ -34,6 +35,7 @@ struct Message {
 struct ToolRun {
     command: String,
     started: bool,
+    output: String,
 }
 
 struct AppState {
@@ -441,13 +443,45 @@ fn show_tool_header(messages: &mut Vec<Message>, method: &str, command: &str) {
     });
 }
 
+fn normalize_tool_output(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .trim_end_matches('\n')
+        .to_string()
+}
+
+fn extract_tool_output(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if text.is_empty() || text == "命令执行完成" {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn append_tool_output(dst: &mut String, chunk: &str) {
+    let chunk = chunk.trim();
+    if chunk.is_empty() {
+        return;
+    }
+    if !dst.is_empty() && !dst.ends_with('\n') {
+        dst.push('\n');
+    }
+    dst.push_str(chunk);
+}
+
 fn push_tool_completion(messages: &mut Vec<Message>, method: &str, command: &str, output: Option<&str>) {
     let mut text = format!("[{method}] 执行完成: {command}");
     if let Some(output) = output {
-        let output = output.trim_end_matches('\n');
+        let output = normalize_tool_output(output);
         if !output.trim().is_empty() {
             text.push('\n');
+            text.push_str("```text\n");
             text.push_str(output);
+            text.push('\n');
+            text.push_str("```");
         }
     }
 
@@ -516,44 +550,37 @@ fn drain_turn_events(state: &mut AppState) {
                                 format!("{method}:#{fallback_id}")
                             }
                         };
+
+                        let command = command.unwrap_or_else(|| "unknown command".to_string());
+                        let text_payload = text;
+                        let output_from_event = extract_tool_output(&text_payload);
                         if tool_done {
-                            let fallback = command
-                                .clone()
-                                .unwrap_or_else(|| "unknown command".to_string());
                             if let Some(run) = state.tool_runs.remove(&key) {
-                                let output = {
-                                    let payload = text.trim();
-                                    if payload.is_empty() || payload == "命令执行完成" {
-                                        None
-                                    } else {
-                                        Some(payload)
-                                    }
-                                };
                                 let command = if run.command.is_empty() {
-                                    fallback
+                                    command.clone()
                                 } else {
                                     run.command
                                 };
+                                let mut output = run.output;
+                                if let Some(chunk) = output_from_event {
+                                    if !output.trim().is_empty() && output.ends_with(chunk) {
+                                        // 只在非重复时追加，避免 codex 先回填完整 output 时出现重复
+                                    } else {
+                                        append_tool_output(&mut output, chunk);
+                                    }
+                                }
+                                push_tool_completion(
+                                    &mut state.messages,
+                                    &method,
+                                    command.as_str(),
+                                    Some(output.trim()),
+                                );
+                            } else {
                                 push_tool_completion(
                                     &mut state.messages,
                                     &method,
                                     &command,
-                                    output,
-                                );
-                            } else {
-                                let output = {
-                                    let payload = text.trim();
-                                    if payload.is_empty() || payload == "命令执行完成" {
-                                        None
-                                    } else {
-                                        Some(payload)
-                                    }
-                                };
-                                push_tool_completion(
-                                    &mut state.messages,
-                                    &method,
-                                    &fallback,
-                                    output,
+                                    output_from_event,
                                 );
                             }
                             state.split_after_tool_completion = true;
@@ -562,10 +589,15 @@ fn drain_turn_events(state: &mut AppState) {
                             continue;
                         }
 
-                        let cmd = command.unwrap_or_default();
                         let run = state.tool_runs.entry(key).or_default();
-                        if run.command.is_empty() && !cmd.is_empty() {
-                            run.command = cmd;
+                        if run.command.is_empty() {
+                            run.command = command.clone();
+                        }
+
+                        if let Some(cmd_echo) = output_from_event {
+                            if cmd_echo != run.command.as_str() {
+                                append_tool_output(&mut run.output, cmd_echo);
+                            }
                         }
 
                         if !run.started {
@@ -666,8 +698,10 @@ fn estimate_rendered_rows(lines: &[Line], width: usize) -> usize {
     let width = width.max(1);
     let mut total = 0usize;
     for line in lines {
-        let chars = line.to_string().chars().count();
-        total += if chars == 0 { 1 } else { (chars - 1) / width + 1 };
+        let txt = line.to_string();
+        let chars = UnicodeWidthStr::width(txt.as_str());
+        let line_width = if chars == 0 { 1 } else { chars };
+        total += (line_width - 1) / width + 1;
     }
     total
 }
