@@ -14,7 +14,7 @@ wasm-bindgen = { version = "0.2", optional = true }
 gloo-net = { version = "0.6", optional = true, features = ["websocket"] }
 futures-channel = { version = "0.3", optional = true }
 futures = { version = "0.3", optional = true }
-wasm-bindgen-futures = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
 
 [features]
 default = ["native"]

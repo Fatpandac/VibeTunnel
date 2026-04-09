@@ -394,7 +394,6 @@ impl ChatClient {
                     }
 
                     if let Some((chunk, done)) = extract_turn_event_text(&event, &turn_id, thread_id) {
-                        let chunk = strip_input_echo_prefix(&chunk, input);
                         let append = merge_stream_chunk(&accumulated, &chunk);
                         if !append.is_empty() {
                             accumulated.push_str(&append);
@@ -428,6 +427,15 @@ impl ChatClient {
                                     if matches!(method, "turn/completed" | "turn/failed" | "turn/terminated" | "turn/interrupted" | "turn/finished")
                                         && chunk.is_empty()
                                     {
+                                        if matches!(method, "turn/failed" | "turn/terminated" | "turn/interrupted") {
+                                            let msg = extract_turn_error_message(&event)
+                                                .unwrap_or_else(|| "turn failed".to_string());
+                                            let _ = stream.send(TurnStreamEvent::Error {
+                                                turn_id: Some(turn_id.clone()),
+                                                message: msg.clone(),
+                                            });
+                                            return Err(msg);
+                                        }
                                         continue;
                                     }
                                 }
@@ -678,8 +686,12 @@ fn extract_turn_event_text(
                 .is_some_and(|ty| ty == "agentMessage");
             if is_agent {
                 let item_text = extract_item_text(item).unwrap_or_default();
+                let phase = item
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 if !item_text.is_empty() {
-                    return Some((item_text, true));
+                    return Some((item_text, phase == "final_answer" || phase.is_empty()));
                 }
                 return None;
             }
@@ -1316,6 +1328,37 @@ fn looks_like_tool_payload(params: &Value) -> bool {
 
 fn extract_turn_status(value: &Value) -> Option<String> {
     value.get("status").and_then(Value::as_str).map(str::to_string)
+}
+
+fn extract_turn_error_message(event: &ServerEvent) -> Option<String> {
+    let params = match event {
+        ServerEvent::Notification { params, .. } => params,
+        ServerEvent::Request { params, .. } => params,
+    };
+
+    if let Some(message) = params
+        .get("turn")
+        .and_then(|turn| turn.get("error"))
+        .and_then(extract_error_message_from_value)
+    {
+        return Some(message);
+    }
+
+    params.get("error").and_then(extract_error_message_from_value)
+}
+
+fn extract_error_message_from_value(value: &Value) -> Option<String> {
+    if let Some(message) = value.get("message").and_then(Value::as_str) {
+        if !message.trim().is_empty() {
+            return Some(message.to_string());
+        }
+    }
+    if let Some(stderr) = value.get("stderr").and_then(Value::as_str) {
+        if !stderr.trim().is_empty() {
+            return Some(stderr.to_string());
+        }
+    }
+    value.as_str().map(str::to_string)
 }
 
 fn extract_turn_text_by_id(thread: &Value, turn_id: &str) -> Option<String> {

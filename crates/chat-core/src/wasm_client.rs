@@ -2,7 +2,8 @@ use crate::protocol::{RpcError, RpcId, RpcRequest, RpcResponse};
 use futures::channel::{mpsc, oneshot};
 use futures::lock::Mutex;
 use futures::{SinkExt, StreamExt};
-use gloo_net::websocket::futures::{Message, WebSocket};
+use gloo_net::websocket::futures::WebSocket;
+use gloo_net::websocket::Message;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,7 +47,7 @@ enum ServerEvent {
     },
 }
 
-type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>;
+type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
 
 #[derive(Debug)]
 pub struct ChatClient {
@@ -305,7 +306,6 @@ impl ChatClient {
             }
 
             if let Some((chunk, done)) = extract_turn_event_text(&event, &turn_id, thread_id) {
-                let chunk = strip_input_echo_prefix(&chunk, input);
                 let append = merge_stream_chunk(&accumulated, &chunk);
                 if !append.is_empty() {
                     accumulated.push_str(&append);
@@ -316,13 +316,46 @@ impl ChatClient {
                 }
 
                 if done {
-                    if accumulated.is_empty() && !fallback.is_empty() {
-                        accumulated = fallback.clone();
-                        for piece in split_text_chunks(&fallback, 24) {
-                            let _ = stream.unbounded_send(TurnStreamEvent::Delta {
-                                turn_id: turn_id.clone(),
-                                text: piece,
-                            });
+                    if accumulated.is_empty() {
+                        let replay = if !fallback.is_empty() {
+                            fallback.clone()
+                        } else if let Some(snapshot) =
+                            self.fetch_turn_snapshot_text(thread_id, &turn_id).await
+                        {
+                            snapshot
+                        } else {
+                            chunk.clone()
+                        };
+
+                        if !replay.is_empty() {
+                            accumulated = replay.clone();
+                            for piece in split_text_chunks(&replay, 24) {
+                                let _ = stream.unbounded_send(TurnStreamEvent::Delta {
+                                    turn_id: turn_id.clone(),
+                                    text: piece,
+                                });
+                            }
+                        } else if matches!(
+                            method.as_str(),
+                            "turn/completed"
+                                | "turn/failed"
+                                | "turn/terminated"
+                                | "turn/interrupted"
+                                | "turn/finished"
+                        ) && chunk.is_empty() {
+                            if matches!(
+                                method.as_str(),
+                                "turn/failed" | "turn/terminated" | "turn/interrupted"
+                            ) {
+                                let message = extract_turn_error_message(&event)
+                                    .unwrap_or_else(|| "turn failed".to_string());
+                                let _ = stream.unbounded_send(TurnStreamEvent::Error {
+                                    turn_id: Some(turn_id.clone()),
+                                    message: message.clone(),
+                                });
+                                return Err(message);
+                            }
+                            continue;
                         }
                     }
                     let _ = stream.unbounded_send(TurnStreamEvent::Completed {
@@ -339,6 +372,21 @@ impl ChatClient {
             message: "connection closed".to_string(),
         });
         Err("connection closed".to_string())
+    }
+
+    async fn fetch_turn_snapshot_text(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<String> {
+        let response = self
+            .request("thread/read", json!({ "threadId": thread_id }))
+            .await
+            .ok()?;
+        response
+            .get("thread")
+            .or_else(|| response.get("result"))
+            .and_then(|thread| extract_turn_text_by_id(thread, turn_id))
     }
 
     pub async fn interrupt_turn(&mut self, thread_id: &str, turn_id: &str) -> Result<(), String> {
@@ -533,8 +581,12 @@ fn extract_turn_event_text(event: &ServerEvent, turn_id: &str, thread_id: &str) 
                 .is_some_and(|ty| ty == "agentMessage");
             if is_agent {
                 let item_text = extract_item_text(item).unwrap_or_default();
+                let phase = item
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 if !item_text.is_empty() {
-                    return Some((item_text, true));
+                    return Some((item_text, phase == "final_answer" || phase.is_empty()));
                 }
             }
         }
@@ -605,7 +657,10 @@ fn extract_turn_tool_event_text(event: &ServerEvent, turn_id: &str) -> Option<To
         .or_else(|| item.and_then(|i| i.get("status")))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let done = method == "item/completed" || method == "command/exec/completed" || status == "completed";
+    let done = method == "item/completed"
+        || method == "command/exec/completed"
+        || method == "tool_result"
+        || status == "completed";
     let item_id = item
         .and_then(|i| i.get("id").and_then(Value::as_str))
         .map(str::to_string);
@@ -648,6 +703,30 @@ fn extract_turn_tool_event_text(event: &ServerEvent, turn_id: &str) -> Option<To
         {
             return Some(ToolEvent {
                 text: output.to_string(),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+        if let Some(stdout) = item
+            .get("stdout")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return Some(ToolEvent {
+                text: stdout.to_string(),
+                command: None,
+                item_id,
+                done,
+            });
+        }
+        if let Some(stderr) = item
+            .get("stderr")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return Some(ToolEvent {
+                text: format!("stderr: {stderr}"),
                 command: None,
                 item_id,
                 done,
@@ -715,6 +794,19 @@ fn extract_turn_tool_event_text(event: &ServerEvent, turn_id: &str) -> Option<To
         });
     }
 
+    if let Some(stderr) = params
+        .get("stderr")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+    {
+        return Some(ToolEvent {
+            text: format!("stderr: {stderr}"),
+            command: None,
+            item_id,
+            done,
+        });
+    }
+
     Some(ToolEvent {
         text: if done {
             "命令执行完成".to_string()
@@ -763,6 +855,37 @@ fn extract_turn_status(value: &Value) -> Option<String> {
     value.get("status").and_then(Value::as_str).map(str::to_string)
 }
 
+fn extract_turn_error_message(event: &ServerEvent) -> Option<String> {
+    let params = match event {
+        ServerEvent::Notification { params, .. } => params,
+        ServerEvent::Request { params, .. } => params,
+    };
+
+    if let Some(message) = params
+        .get("turn")
+        .and_then(|turn| turn.get("error"))
+        .and_then(extract_error_message_from_value)
+    {
+        return Some(message);
+    }
+
+    params.get("error").and_then(extract_error_message_from_value)
+}
+
+fn extract_error_message_from_value(value: &Value) -> Option<String> {
+    if let Some(message) = value.get("message").and_then(Value::as_str) {
+        if !message.trim().is_empty() {
+            return Some(message.to_string());
+        }
+    }
+    if let Some(stderr) = value.get("stderr").and_then(Value::as_str) {
+        if !stderr.trim().is_empty() {
+            return Some(stderr.to_string());
+        }
+    }
+    value.as_str().map(str::to_string)
+}
+
 fn extract_turn_id(value: &Value) -> Option<String> {
     value
         .get("turn")
@@ -798,8 +921,12 @@ fn extract_assistant_text_from_turn(turn: &Value) -> Option<String> {
     }
     turn.get("content")
         .and_then(Value::as_array)
-        .and_then(first_content_text)
-        .or_else(|| turn.get("fragments").and_then(Value::as_array).and_then(first_text_fragment))
+        .and_then(|items| first_content_text(items.as_slice()))
+        .or_else(|| {
+            turn.get("fragments")
+                .and_then(Value::as_array)
+                .and_then(|items| first_text_fragment(items.as_slice()))
+        })
 }
 
 fn extract_assistant_text(value: &Value) -> Option<String> {
@@ -905,6 +1032,56 @@ fn first_text_fragment(fragments: &[Value]) -> Option<String> {
     None
 }
 
+fn extract_turn_text_by_id(thread: &Value, turn_id: &str) -> Option<String> {
+    let turns = thread.get("turns")?.as_array()?;
+    for turn in turns {
+        if is_turn_id_match(turn, turn_id) {
+            let text = extract_turn_payload_text(turn)?;
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn extract_turn_payload_text(turn: &Value) -> Option<String> {
+    let mut chunks = Vec::new();
+
+    if let Some(items) = turn.get("items").and_then(Value::as_array) {
+        for item in items {
+            let item_type = item.get("type").and_then(Value::as_str);
+            if item_type == Some("agentMessage") {
+                collect_text_field(item, "output_text", &mut chunks);
+                collect_text_field(item, "text", &mut chunks);
+                collect_text_field(item, "summary_text", &mut chunks);
+            }
+        }
+        if !chunks.is_empty() {
+            return Some(chunks.join("\n"));
+        }
+    }
+
+    if let Some(content_text) = turn.get("content").and_then(Value::as_array) {
+        let mut chunks = Vec::new();
+        for item in content_text {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                if !text.trim().is_empty() {
+                    chunks.push(text.to_string());
+                }
+            }
+        }
+        if !chunks.is_empty() {
+            return Some(chunks.join("\n"));
+        }
+    }
+
+    turn
+        .get("fragments")
+        .and_then(Value::as_array)
+        .and_then(|fragments| first_text_fragment(fragments.as_slice()))
+}
+
 fn looks_like_tool_payload(value: &Value) -> bool {
     value.get("command").is_some()
         || value.get("commandLine").is_some()
@@ -971,24 +1148,6 @@ fn split_text_chunks(text: &str, chunk_size: usize) -> Vec<String> {
         start = end;
     }
     out
-}
-
-fn strip_input_echo_prefix(chunk: &str, input: &str) -> String {
-    if chunk.is_empty() || input.is_empty() {
-        return chunk.to_string();
-    }
-    let trimmed_chunk = chunk.trim_start_matches('\u{feff}').trim();
-    let trimmed_input = input.trim();
-    if trimmed_chunk.is_empty() || trimmed_input.is_empty() {
-        return chunk.to_string();
-    }
-    if trimmed_chunk == trimmed_input {
-        return String::new();
-    }
-    if let Some(rest) = trimmed_chunk.strip_prefix(trimmed_input) {
-        return rest.to_string();
-    }
-    chunk.to_string()
 }
 
 fn is_echo_of_input(response_text: &str, input: &str) -> bool {

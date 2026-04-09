@@ -84,7 +84,7 @@ impl ChatSession {
             return Err(format!("unsupported provider: {}", config.provider.as_str()));
         }
 
-        let mut client = ChatClient::connect(&config.url, config.trace, config.trace_file).await?;
+        let mut client: ChatClient = ChatClient::connect(&config.url, config.trace, config.trace_file).await?;
         let backend_command = config
             .provider
             .default_backend_command()

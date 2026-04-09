@@ -23,6 +23,67 @@
       button {
         margin-top: 0.5rem;
       }
+      #status-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.5rem;
+        margin-top: 0.75rem;
+      }
+      #status-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        background: #9ca3af;
+        box-shadow: 0 0 0 2px rgba(156, 163, 175, 0.18);
+        transition: background 120ms ease, box-shadow 120ms ease;
+      }
+      #status-dot.status-idle {
+        background: #9ca3af;
+        box-shadow: 0 0 0 2px rgba(156, 163, 175, 0.18);
+      }
+      #status-dot.status-connecting {
+        background: #f59e0b;
+        box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.18);
+      }
+      #status-dot.status-connected {
+        background: #22c55e;
+        box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.18);
+      }
+      #status-dot.status-busy {
+        background: #3b82f6;
+        box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.18);
+      }
+      #status-dot.status-error {
+        background: #ef4444;
+        box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.18);
+      }
+      #loading {
+        display: none;
+        align-items: center;
+        gap: 0.5rem;
+        margin-top: 0.5rem;
+        color: #374151;
+        font-size: 0.95rem;
+      }
+      #loading.visible {
+        display: inline-flex;
+      }
+      .loading-spinner {
+        width: 14px;
+        height: 14px;
+        border-radius: 999px;
+        border: 2px solid rgba(59, 130, 246, 0.2);
+        border-top-color: #3b82f6;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin {
+        from {
+          transform: rotate(0deg);
+        }
+        to {
+          transform: rotate(360deg);
+        }
+      }
     </style>
   </head>
   <body>
@@ -50,21 +111,60 @@
 
     <textarea id="input" rows="3" placeholder="请输入你的问题"></textarea>
     <button id="send" disabled>发送</button>
-    <div>状态：<span id="status">未连接</span></div>
+    <div id="status-wrap">
+      <span id="status-dot" class="status-idle"></span>
+      <span>状态：<span id="status">未连接</span></span>
+    </div>
+    <div id="loading">
+      <span class="loading-spinner"></span>
+      <span id="loading-text">回复中...</span>
+    </div>
 
     <script type="module">
-      import init, { connect, ping, WasmChatClient } from './pkg/wasm_chat_example.js';
+      import init, { ping, WasmChatClient } from './pkg/wasm_chat_example.js';
 
       let client = null;
+      let inFlight = false;
       const $ = (id) => document.getElementById(id);
       const convo = $('conversation');
       const status = $('status');
+      const statusDot = $('status-dot');
+      const loading = $('loading');
 
       function log(msg) {
         const line = document.createElement('div');
         line.textContent = msg;
         convo.appendChild(line);
         convo.scrollTop = convo.scrollHeight;
+      }
+
+      function setStatus(text, kind = 'idle') {
+        status.textContent = text;
+        statusDot.className = '';
+        statusDot.id = 'status-dot';
+        statusDot.classList.add(`status-${kind}`);
+      }
+
+      function setLoading(visible, text = '回复中...') {
+        $('loading-text').textContent = text;
+        loading.classList.toggle('visible', visible);
+      }
+
+      function updateSendAvailability() {
+        $('send').disabled = !client || inFlight;
+        $('input').disabled = !client || inFlight;
+      }
+
+      function startAssistantLine() {
+        const line = document.createElement('div');
+        const prefix = document.createElement('span');
+        const body = document.createElement('span');
+        prefix.textContent = '助手: ';
+        line.appendChild(prefix);
+        line.appendChild(body);
+        convo.appendChild(line);
+        convo.scrollTop = convo.scrollHeight;
+        return body;
       }
 
       async function ensureInit() {
@@ -83,35 +183,93 @@
         const thread_id = $('thread').value.trim() || null;
 
         try {
-          status.textContent = '连接中...';
+          setStatus('连接中...', 'connecting');
+          setLoading(false);
           client = await WasmChatClient.connect(url, provider, thread_id, false);
-          status.textContent = `已连接（provider=${client.provider_name()}，thread=${client.thread_id()}）`;
-          $('send').disabled = false;
+          setStatus(`已连接（provider=${client.provider_name()}，thread=${client.thread_id()}）`, 'connected');
+          updateSendAvailability();
           log(`连接成功（线程: ${client.thread_id()}）`);
         } catch (err) {
           console.error(err);
-          status.textContent = `连接失败：${err}`;
+          setLoading(false);
+          setStatus(`连接失败：${err}`, 'error');
+          updateSendAvailability();
         }
       });
 
       $('send').addEventListener('click', async () => {
-        if (!client) {
+        if (!client || inFlight) {
           return;
         }
         const prompt = $('input').value.trim();
         if (!prompt) return;
 
+        inFlight = true;
+        updateSendAvailability();
         $('input').value = '';
         log(`你: ${prompt}`);
-        status.textContent = '发送中...';
+        setStatus('发送中...', 'busy');
+        setLoading(true, '回复中...');
+        const assistantBody = startAssistantLine();
+        let streamedText = '';
         try {
-          const text = await client.ask(prompt);
-          log(`助手: ${text}`);
-          status.textContent = `完成（线程: ${client.thread_id()}）`;
+          const text = await client.ask_streaming(prompt, (event) => {
+            if (!event || !event.type) {
+              return;
+            }
+
+            if (event.type === 'delta') {
+              const chunk = event.text || '';
+              streamedText += chunk;
+              assistantBody.textContent = streamedText;
+              convo.scrollTop = convo.scrollHeight;
+              return;
+            }
+
+            if (event.type === 'started') {
+              setLoading(true, '正在思考...');
+              return;
+            }
+
+            if (event.type === 'tool') {
+              const command = event.command ? `: ${event.command}` : '';
+              const state = event.done ? 'completed' : 'started';
+              log(`[tool/${state}] ${event.method || 'unknown'}${command}`);
+              return;
+            }
+
+            if (event.type === 'completed') {
+              const fullText = event.text || '';
+              if (fullText) {
+                streamedText = fullText;
+                assistantBody.textContent = fullText;
+                convo.scrollTop = convo.scrollHeight;
+              }
+              return;
+            }
+
+            if (event.type === 'error') {
+              log(`助手错误: ${event.message || 'unknown error'}`);
+            }
+          });
+
+          if ((!assistantBody.textContent || assistantBody.textContent !== text) && text) {
+            assistantBody.textContent = text;
+          }
+          inFlight = false;
+          updateSendAvailability();
+          setLoading(false);
+          setStatus(`已连接（provider=${client.provider_name()}，thread=${client.thread_id()}）`, 'connected');
         } catch (err) {
           console.error(err);
+          if (!assistantBody.textContent) {
+            assistantBody.textContent = '[error]';
+          }
+          inFlight = false;
+          updateSendAvailability();
+          setLoading(false);
           log(`助手错误: ${err}`);
-          status.textContent = '发送失败';
+          setStatus('发送失败', 'error');
         }
       });
     </script>
