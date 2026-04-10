@@ -781,21 +781,7 @@ fn drain_turn_events(state: &mut AppState) {
                             had_event = true;
                             continue;
                         }
-                        if state.split_after_tool_completion {
-                            state.messages.push(Message {
-                                role: Role::Assistant,
-                                text: String::new(),
-                            });
-                            state.split_after_tool_completion = false;
-                        }
-                        if !text.is_empty() {
-                            let last = ensure_last_assistant(&mut state.messages);
-                            let add = merge_stream_chunk(&last.text, &text);
-                            if !add.is_empty() {
-                                last.text.push_str(&add);
-                            }
-                            state.saw_assistant_text = true;
-                        }
+                        let _ = text;
                         done = true;
                         had_event = true;
                     }
@@ -1001,32 +987,7 @@ fn drain_turn_events(state: &mut AppState) {
                     done = true;
                     had_event = true;
                 } else {
-                    if state.split_after_tool_completion {
-                        state.messages.push(Message {
-                            role: Role::Assistant,
-                            text: String::new(),
-                        });
-                        state.split_after_tool_completion = false;
-                    }
-                    if text.is_empty() {
-                        if !state.saw_assistant_text && !state.saw_tool_output {
-                            state.messages.push(Message {
-                                role: Role::System,
-                                text: "当前轮没有可展示文本（可能尚未产出可读回复）".to_string(),
-                            });
-                        }
-                    } else if !state.saw_assistant_text {
-                        let last = ensure_last_assistant(&mut state.messages);
-                        if last.text.trim().is_empty() {
-                            last.text = text;
-                        } else {
-                            let add = merge_stream_chunk(&last.text, &text);
-                            if !add.is_empty() {
-                                last.text.push_str(&add);
-                            }
-                        }
-                        state.saw_assistant_text = true;
-                    }
+                    let _ = text;
                     state.status = "completed".to_string();
                     done = true;
                     had_event = true;
@@ -1059,7 +1020,6 @@ fn drain_turn_events(state: &mut AppState) {
 
     if had_event && state.waiting {
         state.auto_scroll = true;
-        state.auto_scroll = true;
     }
 }
 
@@ -1067,8 +1027,12 @@ fn estimate_rendered_rows(lines: &[Line], width: usize) -> usize {
     let width = width.max(1);
     let mut total = 0usize;
     for line in lines {
-        let chars = line.to_string().chars().count();
-        total += if chars == 0 { 1 } else { (chars - 1) / width + 1 };
+        let visual_width = line.width();
+        total += if visual_width == 0 {
+            1
+        } else {
+            (visual_width.saturating_sub(1) / width) + 1
+        };
     }
     total
 }
