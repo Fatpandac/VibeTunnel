@@ -725,6 +725,10 @@ fn extract_turn_event_text(
         return None;
     }
 
+    if method.starts_with("item/") {
+        return None;
+    }
+
     if matches!(
         method,
         "turn/completed"

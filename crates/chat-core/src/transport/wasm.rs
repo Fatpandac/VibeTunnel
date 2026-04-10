@@ -619,6 +619,10 @@ fn extract_turn_event_text(event: &ServerEvent, turn_id: &str, thread_id: &str) 
         return None;
     }
 
+    if method.starts_with("item/") {
+        return None;
+    }
+
     if method == "turn/completed"
         || method == "turn/failed"
         || method == "turn/terminated"
