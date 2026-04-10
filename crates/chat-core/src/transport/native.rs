@@ -2,9 +2,8 @@
 
 use crate::events::TurnStreamEvent;
 use crate::extract::{
-    collect_text_field, extract_assistant_text, extract_error_message_from_value, extract_item_text,
-    extract_thread_id, extract_turn_id, extract_turn_payload_text, extract_turn_status,
-    extract_turn_text_by_id, first_text_field, first_text_fragment, is_turn_id_match,
+    extract_assistant_text, extract_error_message_from_value, extract_item_text, extract_thread_id,
+    extract_turn_id, extract_turn_status, extract_turn_text_by_id, is_turn_id_match,
     looks_like_tool_payload, merge_stream_chunk, split_text_chunks,
 };
 use crate::protocol::{RpcError, RpcId, RpcRequest, RpcResponse};
