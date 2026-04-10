@@ -3,8 +3,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::sync::{Arc as StdArc, Mutex as StdMutex};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc as StdArc, Mutex as StdMutex};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::{sleep, timeout, Duration};
 use tokio_tungstenite::connect_async;
@@ -14,6 +15,21 @@ type TraceWriter = StdArc<StdMutex<File>>;
 type PendingMap = std::sync::Arc<
     Mutex<std::collections::HashMap<String, oneshot::Sender<Result<Value, String>>>>,
 >;
+
+#[derive(Debug, Clone)]
+struct RequestHandle {
+    tx: mpsc::UnboundedSender<String>,
+    pending: PendingMap,
+    next_id: std::sync::Arc<AtomicI64>,
+    trace: bool,
+    trace_writer: Option<TraceWriter>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InterruptHandle {
+    request: RequestHandle,
+    thread_id: String,
+}
 
 #[derive(Debug, Clone)]
 pub enum TurnStreamEvent {
@@ -55,10 +71,8 @@ enum ServerEvent {
 
 #[derive(Debug)]
 pub struct ChatClient {
-    tx: mpsc::UnboundedSender<String>,
     events: mpsc::UnboundedReceiver<ServerEvent>,
-    pending: PendingMap,
-    next_id: i64,
+    request: RequestHandle,
     trace: bool,
     trace_writer: Option<TraceWriter>,
     thread_id: Option<String>,
@@ -82,6 +96,7 @@ impl ChatClient {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<ServerEvent>();
         let pending: PendingMap = std::sync::Arc::new(Mutex::new(HashMap::new()));
         let pending_for_recv = pending.clone();
+        let next_id = std::sync::Arc::new(AtomicI64::new(0));
 
         tokio::spawn(async move {
             let mut tx = ws_tx;
@@ -168,10 +183,14 @@ impl ChatClient {
         });
 
         Ok(Self {
-            tx: send_tx,
             events: event_rx,
-            pending,
-            next_id: 0,
+            request: RequestHandle {
+                tx: send_tx,
+                pending,
+                next_id,
+                trace,
+                trace_writer: trace_writer.clone(),
+            },
             trace,
             trace_writer,
             thread_id: None,
@@ -317,9 +336,7 @@ impl ChatClient {
             turn_id: turn_id.clone(),
         });
 
-        let fallback = extract_assistant_text(&result)
-            .filter(|txt| !is_echo_of_input(txt, input))
-            .unwrap_or_default();
+        let fallback = extract_assistant_text(&result).unwrap_or_default();
         let mut accumulated = String::new();
 
         let timer = sleep(Duration::from_secs(1200));
@@ -469,22 +486,53 @@ impl ChatClient {
             })
     }
 
-    pub async fn interrupt_turn(&mut self, thread_id: &str, turn_id: &str) -> Result<(), String> {
-        let _ = self
-            .request(
+    pub async fn interrupt_turn(&self, thread_id: &str, turn_id: &str) -> Result<(), String> {
+        self.request
+            .send(
                 "turn/interrupt",
                 json!({
                     "threadId": thread_id,
                     "turnId": turn_id,
                 }),
             )
-            .await?;
-        Ok(())
+            .await
+            .map(|_| ())
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.next_id += 1;
-        let id = self.next_id;
+    pub fn interrupt_handle(&self, thread_id: String) -> InterruptHandle {
+        InterruptHandle {
+            request: self.request.clone(),
+            thread_id,
+        }
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request.send(method, params).await
+    }
+
+    async fn next_event(&mut self) -> Option<ServerEvent> {
+        self.events.recv().await
+    }
+}
+
+impl InterruptHandle {
+    pub async fn interrupt_turn(&self, turn_id: &str) -> Result<(), String> {
+        self.request
+            .send(
+                "turn/interrupt",
+                json!({
+                    "threadId": self.thread_id,
+                    "turnId": turn_id,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+}
+
+impl RequestHandle {
+    async fn send(&self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let req = RpcRequest {
             jsonrpc: "2.0".to_string(),
             id: RpcId::Number(id),
@@ -516,10 +564,6 @@ impl ChatClient {
                 Err("request timeout".to_string())
             }
         }
-    }
-
-    async fn next_event(&mut self) -> Option<ServerEvent> {
-        self.events.recv().await
     }
 }
 
@@ -1483,6 +1527,11 @@ fn extract_assistant_text(value: &Value) -> Option<String> {
 }
 
 fn extract_item_text(item: &Value) -> Option<String> {
+    if let Some(item_type) = item.get("type").and_then(Value::as_str) {
+        if item_type != "agentMessage" {
+            return None;
+        }
+    }
     if let Some(text) = item.get("text").and_then(Value::as_str) {
         return Some(text.to_string());
     }
@@ -1601,33 +1650,6 @@ fn split_text_chunks(text: &str, chunk_size: usize) -> Vec<String> {
         start = end;
     }
     chunks
-}
-
-fn strip_input_echo_prefix(chunk: &str, input: &str) -> String {
-    if chunk.is_empty() || input.is_empty() {
-        return chunk.to_string();
-    }
-    let trimmed_chunk = chunk.trim_start_matches('\u{feff}').trim();
-    let trimmed_input = input.trim();
-    if trimmed_chunk.is_empty() || trimmed_input.is_empty() {
-        return chunk.to_string();
-    }
-    if trimmed_chunk == trimmed_input {
-        return String::new();
-    }
-    if let Some(rest) = trimmed_chunk.strip_prefix(trimmed_input) {
-        return rest.to_string();
-    }
-    chunk.to_string()
-}
-
-fn is_echo_of_input(response_text: &str, input: &str) -> bool {
-    let response = response_text.trim();
-    let input = input.trim();
-    if response.is_empty() || input.is_empty() {
-        return false;
-    }
-    response == input || response.starts_with(input)
 }
 
 fn pretty_json(value: &Value) -> String {

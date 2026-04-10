@@ -6,6 +6,7 @@ use gloo_net::websocket::futures::WebSocket;
 use gloo_net::websocket::Message;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use wasm_bindgen_futures::spawn_local;
 
@@ -49,12 +50,24 @@ enum ServerEvent {
 
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
 
+#[derive(Debug, Clone)]
+struct RequestHandle {
+    tx: mpsc::UnboundedSender<String>,
+    pending: PendingMap,
+    next_id: Arc<AtomicI64>,
+    trace: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InterruptHandle {
+    request: RequestHandle,
+    thread_id: String,
+}
+
 #[derive(Debug)]
 pub struct ChatClient {
-    tx: mpsc::UnboundedSender<String>,
     events: mpsc::UnboundedReceiver<ServerEvent>,
-    pending: PendingMap,
-    next_id: i64,
+    request: RequestHandle,
     thread_id: Option<String>,
     trace: bool,
 }
@@ -71,6 +84,7 @@ impl ChatClient {
         let (event_tx, event_rx) = mpsc::unbounded::<ServerEvent>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_for_recv = pending.clone();
+        let next_id = Arc::new(AtomicI64::new(0));
 
         spawn_local(async move {
             while let Some(msg) = send_rx.next().await {
@@ -153,10 +167,13 @@ impl ChatClient {
         });
 
         Ok(Self {
-            tx: send_tx,
             events: event_rx,
-            pending,
-            next_id: 0,
+            request: RequestHandle {
+                tx: send_tx,
+                pending,
+                next_id,
+                trace,
+            },
             thread_id: None,
             trace,
         })
@@ -281,9 +298,7 @@ impl ChatClient {
             turn_id: turn_id.clone(),
         });
 
-        let fallback = extract_assistant_text(&result)
-            .filter(|txt| !is_echo_of_input(txt, input))
-            .unwrap_or_default();
+        let fallback = extract_assistant_text(&result).unwrap_or_default();
         let mut accumulated = String::new();
 
         while let Some(event) = self.next_event().await {
@@ -389,22 +404,53 @@ impl ChatClient {
             .and_then(|thread| extract_turn_text_by_id(thread, turn_id))
     }
 
-    pub async fn interrupt_turn(&mut self, thread_id: &str, turn_id: &str) -> Result<(), String> {
-        let _ = self
-            .request(
+    pub async fn interrupt_turn(&self, thread_id: &str, turn_id: &str) -> Result<(), String> {
+        self.request
+            .send(
                 "turn/interrupt",
                 json!({
                     "threadId": thread_id,
                     "turnId": turn_id,
                 }),
             )
-            .await?;
-        Ok(())
+            .await
+            .map(|_| ())
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.next_id += 1;
-        let id = self.next_id;
+    pub fn interrupt_handle(&self, thread_id: String) -> InterruptHandle {
+        InterruptHandle {
+            request: self.request.clone(),
+            thread_id,
+        }
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request.send(method, params).await
+    }
+
+    async fn next_event(&mut self) -> Option<ServerEvent> {
+        self.events.next().await
+    }
+}
+
+impl InterruptHandle {
+    pub async fn interrupt_turn(&self, turn_id: &str) -> Result<(), String> {
+        self.request
+            .send(
+                "turn/interrupt",
+                json!({
+                    "threadId": self.thread_id,
+                    "turnId": turn_id,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+}
+
+impl RequestHandle {
+    async fn send(&self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let req = RpcRequest {
             jsonrpc: "2.0".to_string(),
             id: RpcId::Number(id),
@@ -429,10 +475,6 @@ impl ChatClient {
                 Err("response channel closed".to_string())
             }
         }
-    }
-
-    async fn next_event(&mut self) -> Option<ServerEvent> {
-        self.events.next().await
     }
 }
 
@@ -945,6 +987,11 @@ fn extract_assistant_text(value: &Value) -> Option<String> {
 }
 
 fn extract_item_text(item: &Value) -> Option<String> {
+    if let Some(item_type) = item.get("type").and_then(Value::as_str) {
+        if item_type != "agentMessage" {
+            return None;
+        }
+    }
     if let Some(text) = item.get("text").and_then(Value::as_str) {
         return Some(text.to_string());
     }
@@ -1148,12 +1195,6 @@ fn split_text_chunks(text: &str, chunk_size: usize) -> Vec<String> {
         start = end;
     }
     out
-}
-
-fn is_echo_of_input(response_text: &str, input: &str) -> bool {
-    let response = response_text.trim();
-    let input = input.trim();
-    !response.is_empty() && !input.is_empty() && (response == input || response.starts_with(input))
 }
 
 fn pretty_json(value: &Value) -> String {

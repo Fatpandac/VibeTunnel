@@ -111,6 +111,7 @@
 
     <textarea id="input" rows="3" placeholder="请输入你的问题"></textarea>
     <button id="send" disabled>发送</button>
+    <button id="stop" disabled>停止回复</button>
     <div id="status-wrap">
       <span id="status-dot" class="status-idle"></span>
       <span>状态：<span id="status">未连接</span></span>
@@ -125,6 +126,9 @@
 
       let client = null;
       let inFlight = false;
+      let currentTurnId = null;
+      let interruptRequested = false;
+      let pendingInterrupt = false;
       const $ = (id) => document.getElementById(id);
       const convo = $('conversation');
       const status = $('status');
@@ -153,6 +157,36 @@
       function updateSendAvailability() {
         $('send').disabled = !client || inFlight;
         $('input').disabled = !client || inFlight;
+        $('stop').disabled = !client || !inFlight || !currentTurnId;
+      }
+
+      async function requestInterrupt() {
+        if (!client || !inFlight) {
+          return;
+        }
+
+        interruptRequested = true;
+        $('stop').disabled = true;
+        setLoading(true, '正在中断...');
+
+        if (!currentTurnId) {
+          pendingInterrupt = true;
+          return;
+        }
+
+        pendingInterrupt = false;
+        const turnId = currentTurnId;
+
+        try {
+          await client.interrupt_current_turn(turnId);
+          log('系统: 已请求中断当前回复');
+        } catch (err) {
+          console.error(err);
+          log(`系统: 中断失败: ${err}`);
+          interruptRequested = false;
+          pendingInterrupt = false;
+          $('stop').disabled = false;
+        }
       }
 
       function startAssistantLine() {
@@ -205,6 +239,9 @@
         if (!prompt) return;
 
         inFlight = true;
+        currentTurnId = null;
+        interruptRequested = false;
+        pendingInterrupt = false;
         updateSendAvailability();
         $('input').value = '';
         log(`你: ${prompt}`);
@@ -219,6 +256,9 @@
             }
 
             if (event.type === 'delta') {
+              if (interruptRequested) {
+                return;
+              }
               const chunk = event.text || '';
               streamedText += chunk;
               assistantBody.textContent = streamedText;
@@ -227,7 +267,12 @@
             }
 
             if (event.type === 'started') {
+              currentTurnId = event.turnId || null;
+              updateSendAvailability();
               setLoading(true, '正在思考...');
+              if (pendingInterrupt && currentTurnId) {
+                void requestInterrupt('deferred-started');
+              }
               return;
             }
 
@@ -239,6 +284,12 @@
             }
 
             if (event.type === 'completed') {
+              if (interruptRequested) {
+                if (!assistantBody.textContent.trim()) {
+                  assistantBody.textContent = '[已中断]';
+                }
+                return;
+              }
               const fullText = event.text || '';
               if (fullText) {
                 streamedText = fullText;
@@ -249,14 +300,20 @@
             }
 
             if (event.type === 'error') {
+              if (interruptRequested && !assistantBody.textContent.trim()) {
+                assistantBody.textContent = '[已中断]';
+              }
               log(`助手错误: ${event.message || 'unknown error'}`);
             }
           });
 
-          if ((!assistantBody.textContent || assistantBody.textContent !== text) && text) {
+          if (!interruptRequested && (!assistantBody.textContent || assistantBody.textContent !== text) && text) {
             assistantBody.textContent = text;
           }
           inFlight = false;
+          currentTurnId = null;
+          interruptRequested = false;
+          pendingInterrupt = false;
           updateSendAvailability();
           setLoading(false);
           setStatus(`已连接（provider=${client.provider_name()}，thread=${client.thread_id()}）`, 'connected');
@@ -266,11 +323,24 @@
             assistantBody.textContent = '[error]';
           }
           inFlight = false;
+          currentTurnId = null;
+          interruptRequested = false;
+          pendingInterrupt = false;
           updateSendAvailability();
           setLoading(false);
           log(`助手错误: ${err}`);
           setStatus('发送失败', 'error');
         }
+      });
+
+      $('stop').addEventListener('pointerdown', async (event) => {
+        event.preventDefault();
+        await requestInterrupt();
+      });
+
+      $('stop').addEventListener('click', async (event) => {
+        event.preventDefault();
+        await requestInterrupt();
       });
     </script>
   </body>

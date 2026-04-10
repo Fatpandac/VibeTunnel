@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codex_stdio_domain_demo::chat_client::{
-    ChatSession, ChatSessionInit, Provider, TurnStreamEvent,
+    ChatSession, ChatSessionInit, InterruptHandle, Provider, TurnStreamEvent,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
@@ -60,6 +60,8 @@ struct AppState {
     next_tool_fallback_id: u64,
     provider: Provider,
     completed_tool_events: HashSet<String>,
+    interrupt_requested: bool,
+    interrupt_handle: Option<InterruptHandle>,
 }
 
 impl Default for AppState {
@@ -83,6 +85,8 @@ impl Default for AppState {
             next_tool_fallback_id: 0,
             provider: Provider::Codex,
             completed_tool_events: HashSet::new(),
+            interrupt_requested: false,
+            interrupt_handle: None,
         }
     }
 }
@@ -752,6 +756,10 @@ fn drain_turn_events(state: &mut AppState) {
                 Ok(ev) => match ev {
                     TurnStreamEvent::Started { turn_id } => state.turn_id = Some(turn_id),
                     TurnStreamEvent::Delta { text, .. } => {
+                        if state.interrupt_requested {
+                            had_event = true;
+                            continue;
+                        }
                         if state.split_after_tool_completion {
                             state.messages.push(Message {
                                 role: Role::Assistant,
@@ -768,6 +776,11 @@ fn drain_turn_events(state: &mut AppState) {
                         had_event = true;
                     }
                     TurnStreamEvent::Completed { text, .. } => {
+                        if state.interrupt_requested {
+                            done = true;
+                            had_event = true;
+                            continue;
+                        }
                         if state.split_after_tool_completion {
                             state.messages.push(Message {
                                 role: Role::Assistant,
@@ -948,6 +961,16 @@ fn drain_turn_events(state: &mut AppState) {
                         continue;
                     }
                     TurnStreamEvent::Error { message, .. } => {
+                        if state.interrupt_requested {
+                            state.messages.push(Message {
+                                role: Role::System,
+                                text: "当前回复已中断".to_string(),
+                            });
+                            state.status = "interrupted".to_string();
+                            done = true;
+                            had_event = true;
+                            continue;
+                        }
                         state
                             .messages
                             .push(Message { role: Role::System, text: format!("error: {message}") });
@@ -969,35 +992,45 @@ fn drain_turn_events(state: &mut AppState) {
     if let Some(done_rx) = state.done_rx.as_ref() {
         match done_rx.try_recv() {
             Ok(Ok(text)) => {
-                if state.split_after_tool_completion {
+                if state.interrupt_requested {
                     state.messages.push(Message {
-                        role: Role::Assistant,
-                        text: String::new(),
+                        role: Role::System,
+                        text: "当前回复已中断".to_string(),
                     });
-                    state.split_after_tool_completion = false;
-                }
-                if text.is_empty() {
-                    if !state.saw_assistant_text && !state.saw_tool_output {
+                    state.status = "interrupted".to_string();
+                    done = true;
+                    had_event = true;
+                } else {
+                    if state.split_after_tool_completion {
                         state.messages.push(Message {
-                            role: Role::System,
-                            text: "当前轮没有可展示文本（可能尚未产出可读回复）".to_string(),
+                            role: Role::Assistant,
+                            text: String::new(),
                         });
+                        state.split_after_tool_completion = false;
                     }
-                } else if !state.saw_assistant_text {
-                    let last = ensure_last_assistant(&mut state.messages);
-                    if last.text.trim().is_empty() {
-                        last.text = text;
-                    } else {
-                        let add = merge_stream_chunk(&last.text, &text);
-                        if !add.is_empty() {
-                            last.text.push_str(&add);
+                    if text.is_empty() {
+                        if !state.saw_assistant_text && !state.saw_tool_output {
+                            state.messages.push(Message {
+                                role: Role::System,
+                                text: "当前轮没有可展示文本（可能尚未产出可读回复）".to_string(),
+                            });
                         }
+                    } else if !state.saw_assistant_text {
+                        let last = ensure_last_assistant(&mut state.messages);
+                        if last.text.trim().is_empty() {
+                            last.text = text;
+                        } else {
+                            let add = merge_stream_chunk(&last.text, &text);
+                            if !add.is_empty() {
+                                last.text.push_str(&add);
+                            }
+                        }
+                        state.saw_assistant_text = true;
                     }
-                    state.saw_assistant_text = true;
+                    state.status = "completed".to_string();
+                    done = true;
+                    had_event = true;
                 }
-                state.status = "completed".to_string();
-                done = true;
-                had_event = true;
             }
             Ok(Err(err)) => {
                 state
@@ -1015,6 +1048,7 @@ fn drain_turn_events(state: &mut AppState) {
     if done {
         state.waiting = false;
         state.turn_id = None;
+        state.interrupt_requested = false;
         state.stream_rx = None;
         state.done_rx = None;
         state.loading_tick = 0;
@@ -1151,6 +1185,7 @@ fn start_turn(
     state.stream_rx = Some(stream_rx);
     state.done_rx = Some(done_rx);
     state.turn_id = None;
+    state.interrupt_requested = false;
 }
 
 fn main() {
@@ -1246,6 +1281,7 @@ fn main() {
     let mut state = AppState::default();
     state.provider = provider;
     state.thread_id = Some(thread_id.clone());
+    state.interrupt_handle = Some(client.blocking_lock().interrupt_handle());
     state.messages.push(Message {
         role: Role::System,
         text: format!(
@@ -1318,12 +1354,14 @@ fn main() {
                 } if modifiers.contains(KeyModifiers::CONTROL) => {
                     if state.waiting && state.thread_id.is_some() && state.turn_id.is_some() {
                         let turn_id = state.turn_id.clone().unwrap_or_default();
-                        let client = Arc::clone(&client);
-                        rt.spawn(async move {
-                            let mut guard = client.lock().await;
-                            let _ = guard.interrupt_turn(&turn_id).await;
-                        });
-                        state.status = "sent turn/interrupt".to_string();
+                        let interrupt_handle = state.interrupt_handle.clone();
+                        state.interrupt_requested = true;
+                        if let Some(interrupt_handle) = interrupt_handle {
+                            rt.spawn(async move {
+                                let _ = interrupt_handle.interrupt_turn(&turn_id).await;
+                            });
+                        }
+                        state.status = "interrupting current turn".to_string();
                     }
                 }
                 KeyEvent { code: KeyCode::Up, .. } => {

@@ -1,12 +1,17 @@
-use chat_core::{ChatSession, ChatSessionInit, Provider, TurnStreamEvent};
+use chat_core::{ChatSession, ChatSessionInit, InterruptHandle, Provider, TurnStreamEvent};
 use futures::{FutureExt, StreamExt};
+use futures::lock::Mutex;
 use js_sys::{Function, Object, Reflect};
+use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use web_sys::console;
 
 #[wasm_bindgen]
 pub struct WasmChatClient {
-    session: ChatSession,
+    session: Arc<Mutex<ChatSession>>,
+    interrupt_handle: InterruptHandle,
+    thread_id: String,
+    provider: Provider,
 }
 
 #[wasm_bindgen]
@@ -32,14 +37,25 @@ impl WasmChatClient {
         .await
         .map_err(|err| JsValue::from_str(&format!("connect failed: {err}")))?;
 
-        Ok(Self { session })
+        let thread_id = session.thread_id().to_string();
+        let provider = session.provider();
+        let interrupt_handle = session.interrupt_handle();
+
+        Ok(Self {
+            session: Arc::new(Mutex::new(session)),
+            interrupt_handle,
+            thread_id,
+            provider,
+        })
     }
 
     /// 发送一条消息，返回该轮完整回复文本。
     #[wasm_bindgen]
-    pub async fn ask(&mut self, prompt: String) -> Result<String, JsValue> {
+    pub async fn ask(&self, prompt: String) -> Result<String, JsValue> {
         let (tx, _rx) = futures::channel::mpsc::unbounded();
         self.session
+            .lock()
+            .await
             .send_turn_streaming(&prompt, tx)
             .await
             .map_err(|err| JsValue::from_str(&format!("send_turn failed: {err}")))
@@ -54,16 +70,20 @@ impl WasmChatClient {
     /// - `{ type: "error", turnId, message }`
     #[wasm_bindgen]
     pub async fn ask_streaming(
-        &mut self,
+        &self,
         prompt: String,
         on_event: Function,
     ) -> Result<String, JsValue> {
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        let send_future = self
-            .session
-            .send_turn_streaming(&prompt, tx)
-            .map(|result| result.map_err(|err| JsValue::from_str(&format!("send_turn failed: {err}"))))
-            .fuse();
+        let session = Arc::clone(&self.session);
+        let send_future = async move {
+            let mut guard = session.lock().await;
+            guard
+                .send_turn_streaming(&prompt, tx)
+                .await
+                .map_err(|err| JsValue::from_str(&format!("send_turn failed: {err}")))
+        }
+        .fuse();
         futures::pin_mut!(send_future);
         let mut send_done = false;
         let mut final_text: Option<String> = None;
@@ -100,19 +120,19 @@ impl WasmChatClient {
     /// 返回当前会话 thread_id，前端可用于下次恢复。
     #[wasm_bindgen]
     pub fn thread_id(&self) -> String {
-        self.session.thread_id().to_string()
+        self.thread_id.clone()
     }
 
     /// 透传 provider 名称到 UI。
     #[wasm_bindgen]
     pub fn provider(&self) -> String {
-        self.session.provider().as_str().to_string()
+        self.provider.as_str().to_string()
     }
 
     /// 打断当前回合（如用户手动停止时调用）。
     #[wasm_bindgen]
-    pub async fn interrupt_current_turn(&mut self, turn_id: String) -> Result<(), JsValue> {
-        self.session
+    pub async fn interrupt_current_turn(&self, turn_id: String) -> Result<(), JsValue> {
+        self.interrupt_handle
             .interrupt_turn(&turn_id)
             .await
             .map_err(|err| JsValue::from_str(&format!("interrupt failed: {err}")))
@@ -120,7 +140,7 @@ impl WasmChatClient {
 
     #[wasm_bindgen]
     pub fn provider_name(&self) -> String {
-        self.session.provider().display_name().to_string()
+        self.provider.display_name().to_string()
     }
 }
 

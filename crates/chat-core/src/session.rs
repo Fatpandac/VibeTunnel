@@ -4,7 +4,7 @@ use tokio::sync::mpsc as TokioMpsc;
 #[cfg(target_arch = "wasm32")]
 use futures::channel::mpsc as FuturesMpsc;
 
-use crate::{ChatClient, TurnStreamEvent};
+use crate::{ChatClient, InterruptHandle, TurnStreamEvent};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub type TurnStreamSender = TokioMpsc::UnboundedSender<TurnStreamEvent>;
@@ -62,6 +62,7 @@ pub struct ChatSession {
     thread_id: String,
     provider: Provider,
     restored_thread: bool,
+    interrupt_handle: InterruptHandle,
 }
 
 pub struct ChatSessionInit {
@@ -104,11 +105,14 @@ impl ChatSession {
             (client.start_thread().await?, false)
         };
 
+        let interrupt_handle = client.interrupt_handle(thread_id.clone());
+
         Ok(Self {
             client,
             thread_id,
             provider: config.provider,
             restored_thread,
+            interrupt_handle,
         })
     }
 
@@ -143,10 +147,12 @@ impl ChatSession {
             .await
     }
 
-    pub async fn interrupt_turn(&mut self, turn_id: &str) -> Result<(), String> {
-        self.client
-            .interrupt_turn(&self.thread_id, turn_id)
-            .await
+    pub async fn interrupt_turn(&self, turn_id: &str) -> Result<(), String> {
+        self.interrupt_handle.interrupt_turn(turn_id).await
+    }
+
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.interrupt_handle.clone()
     }
 
     /// 当前会话正在使用的 provider 名称（用户展示）

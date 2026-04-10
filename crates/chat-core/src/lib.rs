@@ -9,13 +9,13 @@ mod session;
 mod native;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{ChatClient, TurnStreamEvent};
+pub use native::{ChatClient, InterruptHandle, TurnStreamEvent};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_client;
 
 #[cfg(target_arch = "wasm32")]
-pub use wasm_client::{ChatClient, TurnStreamEvent};
+pub use wasm_client::{ChatClient, InterruptHandle, TurnStreamEvent};
 
 pub use protocol::{RpcError, RpcId, RpcRequest, RpcResponse};
 pub use session::{ChatSession, ChatSessionInit, Provider, TurnStreamSender};
