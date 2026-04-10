@@ -31,7 +31,15 @@ src/
 ### 1. Start the gateway
 
 ```bash
-cargo run --bin vts -- 127.0.0.1:9002
+cargo run --bin vts -- daemon 127.0.0.1:9002
+```
+
+If `vts` is already running in the background, `daemon` will return that it is already started.
+
+Stop it with:
+
+```bash
+cargo run --bin vts -- kill
 ```
 
 ### 2. Run the TUI example
@@ -43,7 +51,7 @@ cargo run --example chat_tui -- ws://127.0.0.1:9002
 Optional flags:
 
 - `--thread-id <id>`: resume a specific thread
-- `--provider <codex|claude>`: tell `vts` which provider backend to bootstrap
+- `--provider <codex|claude>`: choose which provider backend the client asks `vts` to bootstrap
 - `--trace`: write websocket trace logs to `chat-tui-trace.log`
 - `--trace-file <path>`: override the trace log file path
 
@@ -54,6 +62,7 @@ Optional flags:
 Build and run it like this:
 
 ```bash
+cargo run --bin vts -- daemon 127.0.0.1:9002
 cd examples/wasm-chat
 wasm-pack build --target web --out-dir pkg
 python3 -m http.server 8080
