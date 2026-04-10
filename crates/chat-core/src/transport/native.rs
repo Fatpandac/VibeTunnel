@@ -1,3 +1,12 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use crate::events::TurnStreamEvent;
+use crate::extract::{
+    collect_text_field, extract_assistant_text, extract_error_message_from_value, extract_item_text,
+    extract_thread_id, extract_turn_id, extract_turn_payload_text, extract_turn_status,
+    extract_turn_text_by_id, first_text_field, first_text_fragment, is_turn_id_match,
+    looks_like_tool_payload, merge_stream_chunk, split_text_chunks,
+};
 use crate::protocol::{RpcError, RpcId, RpcRequest, RpcResponse};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -31,32 +40,6 @@ pub struct InterruptHandle {
     thread_id: String,
 }
 
-#[derive(Debug, Clone)]
-pub enum TurnStreamEvent {
-    Started {
-        turn_id: String,
-    },
-    Delta {
-        turn_id: String,
-        text: String,
-    },
-    Completed {
-        turn_id: String,
-        text: String,
-    },
-    Tool {
-        method: String,
-        text: String,
-        command: Option<String>,
-        item_id: Option<String>,
-        done: bool,
-    },
-    Error {
-        turn_id: Option<String>,
-        message: String,
-    },
-}
-
 #[derive(Debug)]
 enum ServerEvent {
     Notification {
@@ -81,7 +64,7 @@ pub struct ChatClient {
 impl ChatClient {
     pub async fn connect(url: &str, trace: bool, trace_file: Option<String>) -> Result<Self, String> {
         let trace_writer = if trace {
-            let path = trace_file.unwrap_or_else(|| "chat-cli-trace.log".to_string());
+            let path = trace_file.unwrap_or_else(|| "chat-tui-trace.log".to_string());
             Some(open_trace_writer(&path)?)
         } else {
             None
@@ -1363,17 +1346,6 @@ fn find_command_text(value: &Value) -> Option<String> {
     }
 }
 
-fn looks_like_tool_payload(params: &Value) -> bool {
-    params.get("command").is_some()
-        || params.get("commandLine").is_some()
-        || params.get("commandActions").is_some()
-        || params.get("commandRequest").is_some()
-}
-
-fn extract_turn_status(value: &Value) -> Option<String> {
-    value.get("status").and_then(Value::as_str).map(str::to_string)
-}
-
 fn extract_turn_error_message(event: &ServerEvent) -> Option<String> {
     let params = match event {
         ServerEvent::Notification { params, .. } => params,
@@ -1391,70 +1363,6 @@ fn extract_turn_error_message(event: &ServerEvent) -> Option<String> {
     params.get("error").and_then(extract_error_message_from_value)
 }
 
-fn extract_error_message_from_value(value: &Value) -> Option<String> {
-    if let Some(message) = value.get("message").and_then(Value::as_str) {
-        if !message.trim().is_empty() {
-            return Some(message.to_string());
-        }
-    }
-    if let Some(stderr) = value.get("stderr").and_then(Value::as_str) {
-        if !stderr.trim().is_empty() {
-            return Some(stderr.to_string());
-        }
-    }
-    value.as_str().map(str::to_string)
-}
-
-fn extract_turn_text_by_id(thread: &Value, turn_id: &str) -> Option<String> {
-    let turns = thread.get("turns")?.as_array()?;
-    for turn in turns {
-        if is_turn_id_match(turn, turn_id) {
-            let text = extract_turn_payload_text(turn)?;
-            if !text.trim().is_empty() {
-                return Some(text);
-            }
-        }
-    }
-    None
-}
-
-fn extract_turn_payload_text(turn: &Value) -> Option<String> {
-    let mut chunks = Vec::new();
-
-    if let Some(items) = turn.get("items").and_then(Value::as_array) {
-        for item in items {
-            let item_type = item.get("type").and_then(Value::as_str);
-            if item_type == Some("agentMessage") {
-                collect_text_field(item, "output_text", &mut chunks);
-                collect_text_field(item, "text", &mut chunks);
-                collect_text_field(item, "summary_text", &mut chunks);
-            }
-        }
-        if !chunks.is_empty() {
-            return Some(chunks.join("\n"));
-        }
-    }
-
-    if let Some(content_text) = turn.get("content").and_then(Value::as_array) {
-        let mut chunks = Vec::new();
-        for item in content_text {
-            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                if !text.trim().is_empty() {
-                    chunks.push(text.to_string());
-                }
-            }
-        }
-        if !chunks.is_empty() {
-            return Some(chunks.join("\n"));
-        }
-    }
-
-    turn
-        .get("fragments")
-        .and_then(Value::as_array)
-        .and_then(|fragments| first_text_fragment(fragments.as_slice()))
-}
-
 fn find_turn_in_event<'a>(params: &'a Value, expected_turn_id: &str) -> Option<&'a Value> {
     if let Some(turn) = params.get("turn") {
         if is_turn_id_match(turn, expected_turn_id) {
@@ -1470,187 +1378,6 @@ fn find_turn_in_event<'a>(params: &'a Value, expected_turn_id: &str) -> Option<&
     None
 }
 
-fn is_turn_id_match(turn: &Value, expected_turn_id: &str) -> bool {
-    turn.get("id")
-        .and_then(Value::as_str)
-        .is_some_and(|id| id == expected_turn_id)
-}
-
-fn extract_thread_id(value: &Value) -> Option<String> {
-    value
-        .get("thread")
-        .and_then(|v| v.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| value.get("threadId").and_then(Value::as_str).map(str::to_string))
-}
-
-fn extract_turn_id(value: &Value) -> Option<String> {
-    value
-        .get("turn")
-        .and_then(|v| v.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| value.get("turnId").and_then(Value::as_str).map(str::to_string))
-}
-
-fn extract_assistant_text(value: &Value) -> Option<String> {
-    if let Some(turn) = value.get("turn") {
-        if let Some(items) = turn.get("items").and_then(Value::as_array) {
-            let mut chunks = Vec::new();
-            for item in items {
-                let item_type = item.get("type").and_then(Value::as_str);
-                if item_type == Some("agentMessage") {
-                    collect_text_field(item, "output_text", &mut chunks);
-                    collect_text_field(item, "text", &mut chunks);
-                    collect_text_field(item, "summary_text", &mut chunks);
-                }
-            }
-            if !chunks.is_empty() {
-                return Some(chunks.join("\n"));
-            }
-        }
-
-        if let Some(msg) = turn
-            .get("fragments")
-            .and_then(Value::as_array)
-            .and_then(|fragments| first_text_fragment(fragments.as_slice()))
-        {
-            return Some(msg);
-        }
-    }
-
-    value
-        .get("result")
-        .and_then(first_text_field)
-        .or_else(|| extract_item_text(value))
-}
-
-fn extract_item_text(item: &Value) -> Option<String> {
-    if let Some(item_type) = item.get("type").and_then(Value::as_str) {
-        if item_type != "agentMessage" {
-            return None;
-        }
-    }
-    if let Some(text) = item.get("text").and_then(Value::as_str) {
-        return Some(text.to_string());
-    }
-    if let Some(content) = item.get("content") {
-        if let Some(text) = first_text_field(content) {
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
-    }
-    first_text_field(item)
-}
-
-fn collect_text_field(node: &Value, field: &str, out: &mut Vec<String>) {
-    match node {
-        Value::Object(map) => {
-            if let Some(v) = map.get(field).and_then(Value::as_str) {
-                out.push(v.to_string());
-            }
-            for value in map.values() {
-                collect_text_field(value, field, out);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_text_field(item, field, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn first_text_field(node: &Value) -> Option<String> {
-    match node {
-        Value::Object(map) => {
-            if let Some(v) = map.get("output_text").and_then(Value::as_str) {
-                return Some(v.to_string());
-            }
-            if let Some(v) = map.get("text").and_then(Value::as_str) {
-                return Some(v.to_string());
-            }
-            if let Some(v) = map.get("summary_text").and_then(Value::as_str) {
-                return Some(v.to_string());
-            }
-            for value in map.values() {
-                if let Some(text) = first_text_field(value) {
-                    return Some(text);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                if let Some(text) = first_text_field(item) {
-                    return Some(text);
-                }
-            }
-        }
-        _ => {}
-    }
-
-    None
-}
-
-fn first_text_fragment(fragments: &[Value]) -> Option<String> {
-    for frag in fragments {
-        if let Some(text) = frag.get("text").and_then(Value::as_str) {
-            return Some(text.to_string());
-        }
-    }
-    None
-}
-
-fn merge_stream_chunk(existing: &str, chunk: &str) -> String {
-    if chunk.is_empty() {
-        return String::new();
-    }
-    if existing.is_empty() {
-        return chunk.to_string();
-    }
-    if existing == chunk || existing.ends_with(chunk) {
-        return String::new();
-    }
-    if let Some(rest) = chunk.strip_prefix(existing) {
-        return rest.to_string();
-    }
-    if existing.starts_with(chunk) {
-        return String::new();
-    }
-    chunk.to_string()
-}
-
-fn split_text_chunks(text: &str, chunk_size: usize) -> Vec<String> {
-    let mut chunks = Vec::new();
-    if text.is_empty() {
-        return chunks;
-    }
-
-    let mut start = 0;
-    let chars: Vec<char> = text.chars().collect();
-    while start < chars.len() {
-        let mut end = usize::min(start + chunk_size, chars.len());
-        while end < chars.len() && chars[end - 1] != '\n' && chars[end - 1] != '。' && chars[end - 1] != '！'
-            && chars[end - 1] != '？' && chars[end - 1] != '；' && chars[end - 1] != '，'
-        {
-            end -= 1;
-            if end <= start {
-                end = usize::min(start + chunk_size, chars.len());
-                break;
-            }
-        }
-
-        let chunk: String = chars[start..end].iter().collect();
-        if !chunk.is_empty() {
-            chunks.push(chunk);
-        }
-        start = end;
-    }
-    chunks
-}
 
 fn pretty_json(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())

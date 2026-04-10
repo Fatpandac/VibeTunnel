@@ -1,64 +1,57 @@
-# VibeTunnel Chat CLI
+# VibeTunnel
 
-This project focuses on a Rust Chat TUI that talks to a WebSocket chat gateway (`vts`),
-and exposes a reusable chat capability layer in `crates/chat-core`.
+VibeTunnel is a Rust chat gateway plus reusable chat client core:
 
-## Available binaries
-- `chat-cli` (`src/chat_cli.rs`)
-- `vts` (`src/vts.rs`)
+- `vts`: a WebSocket chat gateway that bootstraps provider backends
+- `chat-core`: reusable native/wasm chat session capability
+- `chat_tui`: a ratatui-based terminal example client
+- `examples/wasm-chat`: a browser example powered by wasm
+
+## Project structure
+
+```text
+crates/
+  chat-core/          reusable chat/session core for native + wasm
+examples/
+  tui/
+    chat_tui.rs       ratatui example client
+  wasm-chat/          browser example + wasm package output
+src/
+  bin/
+    vts.rs            websocket gateway entrypoint
+  server/
+    ws.rs             shared websocket server harness
+    provider/
+      codex.rs        codex backend adapter
+      claude.rs       claude backend adapter
+```
 
 ## Quick start
 
-1. Build all:
-```bash
-cargo build
-```
+### 1. Start the gateway
 
-2. Start WebSocket gateway (vts):
 ```bash
 cargo run --bin vts -- 127.0.0.1:9002
 ```
 
-3. Start TUI client:
+### 2. Run the TUI example
+
 ```bash
-cargo run --bin chat-cli -- ws://127.0.0.1:9002
+cargo run --example chat_tui -- ws://127.0.0.1:9002
 ```
 
-You can optionally pass:
-- `--thread-id <id>` to restore a specific thread by id.
-- `--provider <codex|claude>` to mark the target provider (vts will bootstrap that backend).
-- `--trace` to write websocket trace logs to `chat-cli-trace.log`.
-- `--trace-file <path>` to specify a custom trace file path.
+Optional flags:
 
-Note:
-- `--provider` is used by `chat-cli` to tell `vts` which backend to bootstrap.
+- `--thread-id <id>`: resume a specific thread
+- `--provider <codex|claude>`: tell `vts` which provider backend to bootstrap
+- `--trace`: write websocket trace logs to `chat-tui-trace.log`
+- `--trace-file <path>`: override the trace log file path
 
-## chat-core for web/WASM
+## Browser / WASM example
 
-- `crates/chat-core` holds protocol + transport + session orchestration.
-- Native build uses default features.
-- Browser/WASM build uses:
-  - `chat-core` with `default-features = false`
-  - `features = ["wasm"]`
+`examples/wasm-chat` provides a minimal browser chat client.
 
-Example:
-```toml
-[dependencies]
-chat-core = { path = "crates/chat-core", default-features = false, features = ["wasm"] }
-```
-
-`ChatSession` and `ChatSessionInit` are the stable entry points for both native and wasm targets.
-
-## Notes
-- `chat_client.rs` is now a thin re-export adapter for `chat-core`, and `chat_cli.rs` only owns the TUI layer.
-
-## Browser/WASM 示例
-
-`examples/wasm-chat` 提供了一个最小网页示例，实现：
-- 在浏览器中初始化 `WasmChatClient`
-- 连接 `vts` WebSocket 网关
-- 发送消息并显示返回文本
-- 读取当前 `thread_id` 用于后续恢复
+Build and run it like this:
 
 ```bash
 cd examples/wasm-chat
@@ -66,4 +59,27 @@ wasm-pack build --target web --out-dir pkg
 python3 -m http.server 8080
 ```
 
-打开 `http://127.0.0.1:8080/index.html`。
+Then open:
+
+- `http://127.0.0.1:8080/index.html`
+
+## chat-core
+
+`crates/chat-core` is the shared capability layer used by both the TUI and the wasm example.
+
+- Native usage: default features
+- Wasm usage: disable default features and enable `wasm`
+
+Example:
+
+```toml
+[dependencies]
+chat-core = { path = "crates/chat-core", default-features = false, features = ["wasm"] }
+```
+
+Main entry points:
+
+- `ChatSession`
+- `ChatSessionInit`
+- `Provider`
+- `TurnStreamEvent`

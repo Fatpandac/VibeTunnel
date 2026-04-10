@@ -39,5 +39,5 @@ Open `http://127.0.0.1:8080/index.html`.
 The example calls:
 
 1. `WasmChatClient.connect(...)` -> creates/reuses thread
-2. `WasmChatClient.ask(...)` -> sends turn and receives streamed-completion result text
+2. `WasmChatClient.ask_streaming(...)` -> sends turn and receives streamed turn events + final text
 3. `WasmChatClient.thread_id()` -> persists if you want to resume later

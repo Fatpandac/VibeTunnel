@@ -4,16 +4,13 @@ use std::process::exit;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use codex_stdio_domain_demo::{err_response, RpcRequest, RpcResponse};
-
-mod ws_claude_server;
-mod ws_codex_server;
-mod ws_server;
+use vts::server::{provider::{claude, codex}, ws};
+use vts::{err_response, RpcRequest, RpcResponse};
 
 enum Backend {
     Uninitialized,
-    Codex(ws_codex_server::CodexBackend),
-    Claude(ws_claude_server::ClaudeBackend),
+    Codex(codex::CodexBackend),
+    Claude(claude::ClaudeBackend),
 }
 
 struct VtsBackend {
@@ -59,7 +56,7 @@ impl VtsBackend {
                         "bootstrap codex requires non-empty backendCommand",
                     );
                 }
-                match ws_codex_server::CodexBackend::spawn(&cmd, self.event_tx.clone()) {
+                match codex::CodexBackend::spawn(&cmd, self.event_tx.clone()) {
                     Ok(v) => Backend::Codex(v),
                     Err(err) => {
                         return err_response(req.id, -32000, format!("bootstrap codex failed: {err}"));
@@ -68,7 +65,7 @@ impl VtsBackend {
             }
             "claude" => {
                 let cmd = command.unwrap_or_else(default_claude_backend);
-                Backend::Claude(ws_claude_server::ClaudeBackend::new(self.event_tx.clone(), cmd))
+                Backend::Claude(claude::ClaudeBackend::new(self.event_tx.clone(), cmd))
             }
             _ => {
                 return err_response(
@@ -92,8 +89,8 @@ impl VtsBackend {
     }
 }
 
-impl ws_server::WsBackend for VtsBackend {
-    fn call<'a>(&'a mut self, req: RpcRequest) -> ws_server::BackendFuture<'a> {
+impl ws::WsBackend for VtsBackend {
+    fn call<'a>(&'a mut self, req: RpcRequest) -> ws::BackendFuture<'a> {
         Box::pin(async move {
             match req.method.as_str() {
                 "vts/bootstrap" => self.bootstrap(req).await,
@@ -139,7 +136,7 @@ fn default_claude_backend() -> Vec<String> {
 #[tokio::main]
 async fn main() {
     let listen_addr = parse_args();
-    let result = ws_server::run_ws_server(
+    let result = ws::run_ws_server(
         listen_addr,
         "vts".to_string(),
         |event_tx| Ok(VtsBackend::new(event_tx)),

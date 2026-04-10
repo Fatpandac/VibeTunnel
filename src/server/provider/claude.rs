@@ -13,8 +13,8 @@ use std::process::Stdio;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use codex_stdio_domain_demo::{err_response, RpcId, RpcRequest, RpcResponse};
-use crate::ws_server;
+use crate::{err_response, RpcId, RpcRequest, RpcResponse};
+use crate::server::ws;
 
 pub struct ClaudeBackend {
     event_tx: mpsc::UnboundedSender<Value>,
@@ -371,8 +371,8 @@ impl ClaudeBackend {
     }
 }
 
-impl ws_server::WsBackend for ClaudeBackend {
-    fn call<'a>(&'a mut self, req: RpcRequest) -> ws_server::BackendFuture<'a> {
+impl ws::WsBackend for ClaudeBackend {
+    fn call<'a>(&'a mut self, req: RpcRequest) -> ws::BackendFuture<'a> {
         Box::pin(async move { self.call_inner(req).await })
     }
 }
@@ -1533,7 +1533,7 @@ fn contains_cjk(text: &str) -> bool {
 }
 
 pub async fn run_server(listen_addr: String) -> Result<(), String> {
-    ws_server::run_ws_server(
+    ws::run_ws_server(
         listen_addr,
         "vts".to_string(),
         |event_tx| Ok(ClaudeBackend::new(event_tx, default_claude_backend_command())),

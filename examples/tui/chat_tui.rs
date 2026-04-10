@@ -6,7 +6,7 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use codex_stdio_domain_demo::chat_client::{
+use vts::{
     ChatSession, ChatSessionInit, InterruptHandle, Provider, TurnStreamEvent,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -172,7 +172,7 @@ fn session_file_path() -> PathBuf {
         .unwrap_or_else(|_| ".".to_string());
     Path::new(&home)
         .join(".vibetunnel")
-        .join("chat_cli_session")
+        .join("chat_tui_session")
 }
 
 fn save_last_thread_id(thread_id: &str) {
@@ -1206,7 +1206,7 @@ fn main() {
     let _ = explicit_url;
     let url = url;
 
-    eprintln!("chat-cli start");
+    eprintln!("chat-tui start");
     eprintln!("  url: {url}");
     eprintln!("  trace: {trace}");
     eprintln!("  provider: {}", provider.as_str());

@@ -6,8 +6,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::{timeout, Duration};
 
-use codex_stdio_domain_demo::{err_response, RpcError, RpcId, RpcRequest, RpcResponse};
-use crate::ws_server;
+use crate::{err_response, RpcError, RpcId, RpcRequest, RpcResponse};
+use crate::server::ws;
 
 pub struct CodexBackend {
     _child: Child,
@@ -83,7 +83,7 @@ impl CodexBackend {
                     Err(_) => continue,
                 };
 
-                let consumed = if let Some(id) = ws_server::response_id_key_from_value(&value) {
+                let consumed = if let Some(id) = ws::response_id_key_from_value(&value) {
                     let waiter = {
                         let mut pending_map = pending.lock().await;
                         pending_map.remove(&id)
@@ -114,7 +114,7 @@ impl CodexBackend {
     }
 
     async fn call_inner(&mut self, req: RpcRequest) -> RpcResponse {
-        let req_id = ws_server::response_id_key(&req.id);
+        let req_id = ws::response_id_key(&req.id);
 
         let payload = match serde_json::to_string(&req) {
             Ok(v) => v,
@@ -165,8 +165,8 @@ impl CodexBackend {
     }
 }
 
-impl ws_server::WsBackend for CodexBackend {
-    fn call<'a>(&'a mut self, req: RpcRequest) -> ws_server::BackendFuture<'a> {
+impl ws::WsBackend for CodexBackend {
+    fn call<'a>(&'a mut self, req: RpcRequest) -> ws::BackendFuture<'a> {
         Box::pin(async move { self.call_inner(req).await })
     }
 }
@@ -210,7 +210,7 @@ pub async fn run_server(
     listen_addr: String,
     backend_cmd: Vec<String>,
 ) -> Result<(), String> {
-    ws_server::run_ws_server(
+    ws::run_ws_server(
         listen_addr,
         "vts".to_string(),
         move |event_tx| CodexBackend::spawn(&backend_cmd, event_tx),

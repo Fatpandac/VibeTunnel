@@ -1,12 +1,9 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use serde_json::Value;
 
-pub mod chat_client;
+pub mod server;
 
-pub use chat_client::{
+pub use chat_core::{
     ChatClient, ChatSession, ChatSessionInit, InterruptHandle, Provider, TurnStreamEvent,
     TurnStreamSender,
 };
@@ -43,75 +40,6 @@ pub struct RpcResponse {
 pub struct RpcError {
     pub code: i32,
     pub message: String,
-}
-
-pub struct DomainStore {
-    values: Mutex<HashMap<String, String>>,
-}
-
-impl DomainStore {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            values: Mutex::new(HashMap::new()),
-        })
-    }
-
-    pub async fn execute(self: Arc<Self>, method: &str, params: Value) -> Result<Value, String> {
-        match method {
-            "init" => Ok(json!({
-                "name": "rust-stdio-domain",
-                "version": "0.1.0",
-                "capabilities": ["domain.set", "domain.get", "domain.delete", "domain.list", "domain.clear"]
-            })),
-            "domain.set" => {
-                let request: SetRequest = serde_json::from_value(params).map_err(|_| {
-                    "参数格式错误: domain.set 需要 {\"key\": \"...\", \"value\": \"...\"}".to_string()
-                })?;
-                let mut guard = self.values.lock().await;
-                guard.insert(request.key, request.value);
-                Ok(json!({ "ok": true }))
-            }
-            "domain.get" => {
-                let request: KeyRequest = serde_json::from_value(params).map_err(|_| {
-                    "参数格式错误: domain.get 需要 {\"key\": \"...\"}".to_string()
-                })?;
-                let guard = self.values.lock().await;
-                let value = guard.get(&request.key).cloned();
-                Ok(json!({ "key": request.key, "value": value }))
-            }
-            "domain.delete" => {
-                let request: KeyRequest = serde_json::from_value(params).map_err(|_| {
-                    "参数格式错误: domain.delete 需要 {\"key\": \"...\"}".to_string()
-                })?;
-                let mut guard = self.values.lock().await;
-                let removed = guard.remove(&request.key);
-                Ok(json!({ "deleted": removed }))
-            }
-            "domain.list" => {
-                let guard = self.values.lock().await;
-                let entries: Vec<_> = guard.iter().map(|(k, v)| json!({ "key": k, "value": v })).collect();
-                Ok(json!({ "items": entries }))
-            }
-            "domain.clear" => {
-                let mut guard = self.values.lock().await;
-                guard.clear();
-                Ok(json!({ "ok": true }))
-            }
-            "system.ping" => Ok(json!({ "pong": true })),
-            _ => Err(format!("Method not found: {method}")),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct SetRequest {
-    key: String,
-    value: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct KeyRequest {
-    key: String,
 }
 
 pub fn ok_response(id: RpcId, result: Value) -> RpcResponse {

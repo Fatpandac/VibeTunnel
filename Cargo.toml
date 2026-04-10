@@ -1,5 +1,5 @@
 [package]
-name = "codex-stdio-domain-demo"
+name = "vts"
 version = "0.1.0"
 edition = "2021"
 
@@ -16,8 +16,8 @@ chat-core = { path = "crates/chat-core" }
 
 [[bin]]
 name = "vts"
-path = "src/vts.rs"
+path = "src/bin/vts.rs"
 
-[[bin]]
-name = "chat-cli"
-path = "src/chat_cli.rs"
+[[example]]
+name = "chat_tui"
+path = "examples/tui/chat_tui.rs"

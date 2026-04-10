@@ -2,7 +2,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 
-use codex_stdio_domain_demo::{err_response, RpcId, RpcRequest, RpcResponse};
+use crate::{err_response, RpcId, RpcRequest, RpcResponse};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::TcpListener;
