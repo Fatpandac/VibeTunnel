@@ -1,5 +1,7 @@
 use std::env;
-use std::process::exit;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{exit, Command, Stdio};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -108,11 +110,101 @@ impl ws::WsBackend for VtsBackend {
     }
 }
 
-fn parse_args() -> String {
-    env::args()
-        .skip(1)
-        .find(|arg| !arg.starts_with('-'))
-        .unwrap_or_else(|| "127.0.0.1:9002".to_string())
+enum CliCommand {
+    Daemon { listen_addr: String },
+    Kill,
+    Serve { listen_addr: String },
+}
+
+fn pid_file_path() -> PathBuf {
+    let home = env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".vibetunnel").join("vts.pid")
+}
+
+fn ensure_pid_dir() -> Result<(), String> {
+    let pid_path = pid_file_path();
+    let Some(parent) = pid_path.parent() else {
+        return Err("invalid pid file path".to_string());
+    };
+    fs::create_dir_all(parent).map_err(|err| format!("create pid directory failed: {err}"))
+}
+
+fn read_pid() -> Option<u32> {
+    let raw = fs::read_to_string(pid_file_path()).ok()?;
+    raw.trim().parse::<u32>().ok()
+}
+
+fn write_pid(pid: u32) -> Result<(), String> {
+    ensure_pid_dir()?;
+    fs::write(pid_file_path(), format!("{pid}\n"))
+        .map_err(|err| format!("write pid file failed: {err}"))
+}
+
+fn clear_pid_file() {
+    let _ = fs::remove_file(pid_file_path());
+}
+
+fn process_is_running(pid: u32) -> bool {
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn spawn_daemon(listen_addr: &str) -> Result<u32, String> {
+    let exe = env::current_exe().map_err(|err| format!("resolve current exe failed: {err}"))?;
+    let child = Command::new(exe)
+        .arg("__serve")
+        .arg(listen_addr)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("spawn daemon failed: {err}"))?;
+    let pid = child.id();
+    write_pid(pid)?;
+    Ok(pid)
+}
+
+fn kill_daemon(pid: u32) -> Result<(), String> {
+    let status = Command::new("kill")
+        .arg(pid.to_string())
+        .status()
+        .map_err(|err| format!("invoke kill failed: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("kill exited with status: {status}"))
+    }
+}
+
+fn parse_args() -> Result<CliCommand, String> {
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
+        Some("daemon") => {
+            let listen_addr = args
+                .next()
+                .unwrap_or_else(|| "127.0.0.1:9002".to_string());
+            Ok(CliCommand::Daemon { listen_addr })
+        }
+        Some("kill") => Ok(CliCommand::Kill),
+        Some("__serve") => {
+            let listen_addr = args
+                .next()
+                .unwrap_or_else(|| "127.0.0.1:9002".to_string());
+            Ok(CliCommand::Serve { listen_addr })
+        }
+        Some(other) => Err(format!(
+            "unknown command: {other}\nusage: vts daemon [listen_addr] | vts kill"
+        )),
+        None => Err("usage: vts daemon [listen_addr] | vts kill".to_string()),
+    }
 }
 
 fn default_codex_backend() -> Vec<String> {
@@ -135,16 +227,71 @@ fn default_claude_backend() -> Vec<String> {
 
 #[tokio::main]
 async fn main() {
-    let listen_addr = parse_args();
-    let result = ws::run_ws_server(
-        listen_addr,
-        "vts".to_string(),
-        |event_tx| Ok(VtsBackend::new(event_tx)),
-    )
-    .await;
+    let command = match parse_args() {
+        Ok(command) => command,
+        Err(err) => {
+            eprintln!("{err}");
+            exit(1);
+        }
+    };
 
-    if let Err(err) = result {
-        eprintln!("vts failed: {err}");
-        exit(1);
+    match command {
+        CliCommand::Daemon { listen_addr } => {
+            if let Some(pid) = read_pid() {
+                if process_is_running(pid) {
+                    println!("vts already running (pid: {pid})");
+                    return;
+                }
+                clear_pid_file();
+            }
+
+            match spawn_daemon(&listen_addr) {
+                Ok(pid) => {
+                    println!("vts daemon started (pid: {pid}) on ws://{listen_addr}");
+                }
+                Err(err) => {
+                    eprintln!("vts daemon failed: {err}");
+                    exit(1);
+                }
+            }
+        }
+        CliCommand::Kill => {
+            let Some(pid) = read_pid() else {
+                println!("vts is not running");
+                return;
+            };
+
+            if !process_is_running(pid) {
+                clear_pid_file();
+                println!("vts is not running");
+                return;
+            }
+
+            match kill_daemon(pid) {
+                Ok(()) => {
+                    clear_pid_file();
+                    println!("vts stopped (pid: {pid})");
+                }
+                Err(err) => {
+                    eprintln!("vts kill failed: {err}");
+                    exit(1);
+                }
+            }
+        }
+        CliCommand::Serve { listen_addr } => {
+            let result = ws::run_ws_server(
+                listen_addr,
+                "vts".to_string(),
+                |event_tx| Ok(VtsBackend::new(event_tx)),
+            )
+            .await;
+
+            clear_pid_file();
+
+            if let Err(err) = result {
+                eprintln!("vts failed: {err}");
+                exit(1);
+            }
+        }
     }
 }
