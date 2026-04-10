@@ -130,11 +130,20 @@
       let currentTurnId = null;
       let interruptRequested = false;
       let pendingInterrupt = false;
+      let connectedProvider = 'codex';
       const $ = (id) => document.getElementById(id);
       const convo = $('conversation');
       const status = $('status');
       const statusDot = $('status-dot');
       const loading = $('loading');
+
+      function providerDisplayName(provider) {
+        const normalized = String(provider || '').toLowerCase();
+        if (normalized === 'claude') {
+          return 'Claude Code';
+        }
+        return 'Codex';
+      }
 
       function log(msg) {
         const line = document.createElement('div');
@@ -176,6 +185,7 @@
         currentTurnId = null;
         interruptRequested = false;
         pendingInterrupt = false;
+        connectedProvider = 'codex';
         $('input').value = '';
         setLoading(false);
         setStatus('未连接', 'idle');
@@ -211,11 +221,11 @@
         }
       }
 
-      function startAssistantLine() {
+      function startAssistantLine(providerName) {
         const line = document.createElement('div');
         const prefix = document.createElement('span');
         const body = document.createElement('span');
-        prefix.textContent = '助手: ';
+        prefix.textContent = `${providerDisplayName(providerName)}: `;
         line.appendChild(prefix);
         line.appendChild(body);
         convo.appendChild(line);
@@ -242,7 +252,8 @@
           setStatus('连接中...', 'connecting');
           setLoading(false);
           client = await WasmChatClient.connect(url, provider, thread_id, false);
-          setStatus(`已连接（provider=${client.provider_name()}，thread=${client.thread_id()}）`, 'connected');
+          connectedProvider = provider;
+          setStatus(`已连接（provider=${providerDisplayName(connectedProvider)}，thread=${client.thread_id()}）`, 'connected');
           updateSendAvailability();
           log(`连接成功（线程: ${client.thread_id()}）`);
         } catch (err) {
@@ -274,7 +285,7 @@
         log(`你: ${prompt}`);
         setStatus('发送中...', 'busy');
         setLoading(true, '回复中...');
-        const assistantBody = startAssistantLine();
+        const assistantBody = startAssistantLine(connectedProvider || $('provider').value || 'codex');
         let streamedText = '';
         try {
           const text = await client.ask_streaming(prompt, (event) => {
@@ -330,7 +341,7 @@
               if (interruptRequested && !assistantBody.textContent.trim()) {
                 assistantBody.textContent = '[已中断]';
               }
-              log(`助手错误: ${event.message || 'unknown error'}`);
+              log(`${providerDisplayName(connectedProvider)} 错误: ${event.message || 'unknown error'}`);
             }
           });
 
@@ -343,7 +354,7 @@
           pendingInterrupt = false;
           updateSendAvailability();
           setLoading(false);
-          setStatus(`已连接（provider=${client.provider_name()}，thread=${client.thread_id()}）`, 'connected');
+          setStatus(`已连接（provider=${providerDisplayName(connectedProvider)}，thread=${client.thread_id()}）`, 'connected');
         } catch (err) {
           console.error(err);
           if (!assistantBody.textContent) {
@@ -355,7 +366,7 @@
           pendingInterrupt = false;
           updateSendAvailability();
           setLoading(false);
-          log(`助手错误: ${err}`);
+          log(`${providerDisplayName(connectedProvider)} 错误: ${err}`);
           setStatus('发送失败', 'error');
         }
       });
